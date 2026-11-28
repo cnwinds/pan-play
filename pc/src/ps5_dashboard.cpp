@@ -4,6 +4,7 @@
 
 #include "panplay/trace.hpp"
 #include "ps5_appinst.hpp"
+#include "ps5_titles.hpp"
 
 #include <filesystem>
 #include <fstream>
@@ -70,6 +71,7 @@ DashboardIcon install_dashboard_icon(int port, std::string* error) {
     if (!write_file(param_path, param) || !write_file(icon_path, icon)) return "写不进 " + app_dir + "/sce_sys";
     panplay::log_info("桌面图标：已写入 " + app_dir + "/sce_sys");
     std::filesystem::remove(marker_path, dir_error);
+    clear_stray_titles();
     if (std::string registered_error = register_app(kTitleId); !registered_error.empty()) return registered_error;
     if (!write_file(marker_path, "1")) panplay::log_warn("桌面图标：注册标记写不进 " + marker_path + "，下次启动会再注册一次");
     return std::string();

@@ -35,8 +35,12 @@ extern const char* const kTitleBusyError;
 // 不能在 with_privileged_auth 里调用。
 bool console_title_running(const std::string& game_dir);
 
-// 盘游启动时按 /user/app/*/mount.lnk 把还没挂上的游戏目录挂回去。
+// 盘游启动时按 /user/app/*/mount.lnk 把还没挂上的游戏目录挂回去。在主机桌面上删掉、又被系统注册回去的游戏顺带注销掉。
 void restore_console_mounts();
+
+// 在主机桌面上删掉的游戏：卸掉 /system_ex/app/<ID> 上还挂着的游戏目录，不然下一次整体重新扫描系统会把它当系统应用注册回来；
+// 已经注册回来的注销掉。调注册接口之前都要做。在 with_privileged_auth 里、load_app_inst_util 之后调用。
+void clear_stray_titles();
 
 // ShadowMountPlus 在运行时注册、挂载都交给它，盘游不动手，免得两边抢同一个游戏。
 bool shadowmount_running();

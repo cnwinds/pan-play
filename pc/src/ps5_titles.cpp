@@ -37,6 +37,7 @@ constexpr const char* kAppBase = "/user/app";
 constexpr const char* kAppMetaBase = "/user/appmeta";
 constexpr const char* kTrophyMetaBase = "/system_data/priv/appmeta";
 constexpr const char* kSystemExBase = "/system_ex/app";
+constexpr const char* kAppDb = "/system_data/priv/mms/app.db";
 // /system_ex/app/<ID> 上最多卸几层 nullfs。正常只有一层，叠多了说明有别的工具在用，宁可报错也不硬来。
 constexpr int kMaxNullfsLayers = 4;
 // PS5 基于 FreeBSD 11，statfs 里记挂载来源的 f_mntfromname 只有 88 字节，长路径会被截断。
@@ -601,6 +602,55 @@ void remove_staged(const std::string& id) {
   }
 }
 
+// ---- 在主机桌面上删掉的游戏 ----
+// 系统删掉 /user/app/<ID>，却不卸 /system_ex/app/<ID> 上的 nullfs。固件 12 起注册别的游戏要整体重新扫描，
+// 系统把还挂着的游戏目录当系统应用注册回来（app.db 里记的路径是 /system_ex/app/<ID>/sce_sys），挂载一卸就成了删不掉的默认图标。
+
+// 不解析 app.db，只在文件里找这个路径：正常注册的游戏记的是 /user/app/<ID>/sce_sys，只有系统应用和这种残留记的是它。
+bool registered_from_system_ex(const std::string& app_db, const std::string& id) {
+  return app_db.find(system_ex_path(id) + "/sce_sys") != std::string::npos;
+}
+
+// 主机上已经没有这个游戏（/user/app/<ID> 不在），/system_ex/app/<ID> 却还挂着游戏目录、或者系统从那里把它注册回去了。系统应用和正式版不算。
+bool stray_title(const std::string& id, const std::string& app_db) {
+  if (!valid_title_id(id) || id.rfind("NPXS", 0) == 0) return false;
+  std::error_code ec;
+  if (fs::exists(app_dir(id), ec) || official_install(id)) return false;
+  return mount_top(system_ex_path(id)).type == "nullfs" || registered_from_system_ex(app_db, id);
+}
+
+// 卸掉留下的挂载，注销被系统注册回去的应用。在 with_privileged_auth 里、load_app_inst_util 之后调用。
+void clear_stray_title(const std::string& id, const std::string& app_db) {
+  const std::string target = system_ex_path(id);
+  if (mount_top(target).type == "nullfs") {
+    if (auto error = unmount_nullfs(id, false); !error.empty()) {
+      panplay::log_warn(id + " 在主机上删掉了，" + target + " 上的挂载卸不掉：" + error);
+      return;
+    }
+    panplay::log_info(id + " 在主机上删掉了，卸掉还挂在 " + target + " 的游戏目录");
+  }
+  if (!registered_from_system_ex(app_db, id)) return;
+  if (auto error = uninstall_app(id); !error.empty()) {
+    panplay::log_warn("注销系统从 " + target + " 注册回去的 " + id + " 失败：" + error);
+    return;
+  }
+  panplay::log_info("已注销系统从 " + target + " 注册回去的 " + id);
+  // 空目录才删得掉。app.db 里删掉的记录可能还留着这个路径，目录不在就不会每次再注销一遍。
+  std::error_code ec;
+  fs::remove(target, ec);
+}
+
+std::vector<std::string> stray_titles(const std::string& app_db) {
+  std::vector<std::string> found;
+  if (shadowmount_running()) return found;
+  std::error_code ec;
+  for (fs::directory_iterator it(kSystemExBase, ec), end; !ec && it != end; it.increment(ec)) {
+    const std::string id = it->path().filename().u8string();
+    if (stray_title(id, app_db)) found.push_back(id);
+  }
+  return found;
+}
+
 // 旧版盘游在主机上装的游戏文件权限是 0644 之类，没有执行位，主机启动不了（新装的见 install_sink 的 open_up）。
 // 注册时把整个游戏目录补成 0777，和 FTP 传上来的一样。返回补了多少个。
 int open_up_tree(const std::string& game_dir) {
@@ -710,6 +760,11 @@ std::string managed_game_source(const std::string& title_id) {
   return read_link(title_id);
 }
 
+void clear_stray_titles() {
+  const std::string app_db = read_text(kAppDb);
+  for (const auto& id : stray_titles(app_db)) clear_stray_title(id, app_db);
+}
+
 ConsoleTitle inspect_console_title(const std::string& install_dir) {
   ConsoleTitle title;
   // 镜像版要挂上镜像才读得到游戏信息；挂过的不再挂。
@@ -768,6 +823,7 @@ std::string register_console_title(const std::string& install_dir) {
     };
     if (auto staged = stage_metadata(id, game_dir); !staged.empty()) return undo(staged);
     if (auto mounted = mount_game(id, game_dir, false); !mounted.empty()) return undo(mounted);
+    clear_stray_titles();
     if (auto registered = register_app(id); !registered.empty()) return registered;
     fs::remove(pending_path(id), ec);
     return "";
@@ -786,7 +842,10 @@ std::string unregister_dir(const std::string& game_dir) {
   if (id.empty()) return "";
   const bool linked = linked_to(id, game_dir);
   const bool mounted = mounted_from(id, game_dir);
-  if (!linked && !mounted) return "";
+  // 在主机上删掉过的：mount.lnk 跟着 /user/app/<ID> 没了，系统却可能已经从挂载点把它注册回去了。
+  const std::string app_db = linked ? "" : read_text(kAppDb);
+  const bool stray = !linked && stray_title(id, app_db);
+  if (!linked && !mounted && !stray) return "";
   if (official_install(id)) {
     panplay::log_info(id + " 在主机上已经是正式版，不动主机那边，只删游戏目录");
     return "";
@@ -799,15 +858,16 @@ std::string unregister_dir(const std::string& game_dir) {
   // 标记还在说明上次注册没确认成功：系统里可能有也可能没有这个应用。照样试着注销，失败也不拦着删除。
   const bool confirmed = !fs::exists(pending_path(id), pending_ec);
   bool can_uninstall = false;
-  if (linked) {
+  if (linked || stray) {
     const std::string load_error = load_app_inst_util();
-    if (!load_error.empty() && confirmed) return load_error;
+    if (!load_error.empty() && linked && confirmed) return load_error;
     can_uninstall = load_error.empty();
   }
   panplay::log_info("从主机注销：" + id + "，" + game_dir);
   const std::string error = with_privileged_auth([&]() -> std::string {
     // 先卸掉挂载，免得系统注销时顺着挂载删到游戏文件；卸不干净（游戏在运行、有别的挂载）就不往下走。
     if (auto unmounted = unmount_nullfs(id, false); !unmounted.empty()) return unmounted;
+    if (stray && can_uninstall) clear_stray_title(id, app_db);
     if (!linked) return "";
     if (can_uninstall) {
       if (auto uninstalled = uninstall_app(id); !uninstalled.empty()) {
@@ -848,6 +908,17 @@ void restore_console_mounts() {
   if (shadowmount_running()) {
     panplay::log_info("ShadowMountPlus 在运行，游戏挂载交给它");
     return;
+  }
+  // 以前在主机上删掉、又被系统注册回去的游戏，桌面上留着删不掉的默认图标，启动时清掉。
+  if (!stray_titles(read_text(kAppDb)).empty()) {
+    if (const std::string error = load_app_inst_util(); !error.empty()) {
+      panplay::log_warn("清理主机上删掉的游戏：" + error);
+    } else {
+      with_privileged_auth([]() -> std::string {
+        clear_stray_titles();
+        return "";
+      });
+    }
   }
   struct Pending {
     std::string id;
