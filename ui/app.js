@@ -1022,9 +1022,9 @@ const actionText = {
   "need-settings": "先到设置里填写存放位置",
 };
 
-// 网盘上同一款游戏按格式分的子目录（@folder、@zstd、@exfat、@other）。
+// 网盘上同一款游戏按格式分的子目录（@folder、@pkg、@zstd、@exfat、@other）。
 const variantText = {
-  folder: "文件夹", zstd: "ZSTD", exfat: "exFAT 镜像",
+  folder: "文件夹", pkg: "fPKG", zstd: "ZSTD", exfat: "exFAT 镜像",
   other: "其他格式", unknown: "其他格式", "": "没分格式",
 };
 function variantLabel(format) {
@@ -1044,11 +1044,14 @@ function consoleSummary(info) {
 // 启动后这么多秒内就退出的，多半是崩溃了。
 const quickExitSeconds = 30;
 
-// 最近一次在主机上启动出了问题（很快就退出、backport 库没挂上）时的一句话；一切正常时为 null，不显示。
+// 最近一次在主机上启动出了问题（很快就退出、backport 没放上）时的一句话；一切正常时为 null，不显示。
 function launchSummary(info) {
   const report = info.launch;
   if (!report) return null;
-  const lib = report.fakelib_error ? `backport 库没挂上：${report.fakelib_error}` : "";
+  const problems = [];
+  if (report.fakelib_error) problems.push(`backport 库没挂上：${report.fakelib_error}`);
+  if (report.redirect_error) problems.push(`backport 文件没放进游戏：${report.redirect_error}`);
+  const lib = problems.join("；");
   if (report.exited_at) {
     const ran = Math.max(1, Math.round((report.exited_at - report.at) / 1000));
     if (ran < quickExitSeconds) return { text: `启动后 ${ran} 秒就退出了，多半是崩溃` + (lib ? `；${lib}` : ""), state: "warn" };
@@ -1246,7 +1249,12 @@ function jobLook(game, task, label) {
     if (message === "正在暂停…") return { phase: "pausing", fraction, text: percent(fraction), detail };
     if (message.startsWith("安装中断")) return { phase: "retry", fraction, text: percent(fraction), detail };
     if (message === "正在收尾") return { phase: "finish", fraction: 1, text: "100%", detail };
-    if (message.startsWith("正在注册") || message.includes("在主机上安装")) return { phase: "console", fraction: 1, text: "100%", detail };
+    if (message.startsWith("正在注册")) return { phase: "console", fraction: 1, text: "100%", detail };
+    // 交给主机安装（激活包、fPKG）：主机那边的进度在冒号后面，没有时只写在装。
+    if (message.includes("在主机上安装")) {
+      const step = message.includes("：") ? message.slice(message.lastIndexOf("：") + 1) : "";
+      return { phase: "console", fraction: 1, text: step || "主机安装中", detail };
+    }
     if (message === "正在核对" && task.files_to_check > 0) {
       const checked = Math.min(1, task.files_checked / task.files_to_check);
       return { phase: "check", fraction: checked, text: percent(checked), detail };
@@ -2537,6 +2545,7 @@ async function loadSettings() {
   renderTarget(settings.target);
   renderDictionary(settings.max_dictionary_mb ?? settings.default_dictionary_mb, settings.default_dictionary_mb);
   form.elements.verbose_log.checked = Boolean(settings.verbose_log);
+  form.elements.console_pro.checked = Boolean(settings.console_pro);
   form.elements.drive_cap_gb.value = settings.drive_cap_gb ?? "";
   form.elements.drive_reserve_gb.value = settings.drive_reserve_gb ?? "";
   $("#log-path").textContent = settings.log_path || "";
@@ -2623,6 +2632,7 @@ form.addEventListener("submit", async (event) => {
   for (const name of ["local_dir", "ftp_host", "ftp_port", "ftp_dir"]) body[name] = form.elements[name].value;
   body.max_dictionary_mb = chosenDictionary();
   body.verbose_log = form.elements.verbose_log.checked;
+  body.console_pro = form.elements.console_pro.checked;
   for (const name of ["drive_cap_gb", "drive_reserve_gb"]) {
     const value = form.elements[name].value.trim();
     if (value) body[name] = Number(value);

@@ -2,6 +2,7 @@
 
 #include "panplay/json.hpp"
 
+#include <algorithm>
 #include <cctype>
 #include <cstdlib>
 
@@ -9,12 +10,77 @@ namespace panplay {
 
 namespace fs = std::filesystem;
 
+namespace {
+
+constexpr int kMaxBackportDepth = 64;
+
+std::string plan_redirects_in(const fs::path& from_dir, const fs::path& to_dir, bool root, int depth,
+                              std::vector<BackportRedirect>* out) {
+  if (depth >= kMaxBackportDepth) return "backport 目录超过 " + std::to_string(kMaxBackportDepth) + " 层";
+  std::error_code ec;
+  std::vector<fs::path> entries;
+  for (fs::directory_iterator it(from_dir, ec), end; !ec && it != end; it.increment(ec)) entries.push_back(it->path());
+  if (ec) return "列不出 " + from_dir.u8string() + "：" + ec.message();
+  std::sort(entries.begin(), entries.end());
+  for (const fs::path& from : entries) {
+    const std::string name = from.filename().u8string();
+    if (root && (name == "fakelib" || name == "fakelib2")) continue;
+    const fs::path to = to_dir / from.filename();
+    const fs::file_status own = fs::symlink_status(from, ec);
+    if (ec) return "读不了 " + from.u8string() + "：" + ec.message();
+    bool whole_dir = false;
+    if (fs::is_directory(own)) {
+      const fs::file_status there = fs::status(to, ec);
+      if (there.type() == fs::file_type::not_found) {
+        whole_dir = true;
+      } else if (ec) {
+        return "读不了 " + to.u8string() + "：" + ec.message();
+      } else if (fs::is_directory(there)) {
+        if (auto error = plan_redirects_in(from, to, false, depth + 1, out); !error.empty()) return error;
+        continue;
+      } else {
+        return to.u8string() + " 在游戏里是文件，backport 里却是目录";
+      }
+    } else if (!fs::is_regular_file(own)) {
+      continue;
+    }
+    if (out->size() >= kMaxBackportRedirects) {
+      return "backport 里要放的文件超过 " + std::to_string(kMaxBackportRedirects) + " 个";
+    }
+    out->push_back({from.u8string(), to.u8string(), whole_dir});
+  }
+  return "";
+}
+
+}  // namespace
+
 std::string pick_fakelib(const fs::path& game_dir) {
   std::error_code ec;
   for (const char* name : {"fakelib2", "fakelib"}) {
     if (fs::is_directory(game_dir / name, ec)) return name;
   }
   return "";
+}
+
+fs::path find_backport_dir(const fs::path& root, const std::string& title_id) {
+  if (title_id.empty()) return {};
+  std::error_code ec;
+  if (fs::is_directory(root / title_id, ec)) return root / title_id;
+  std::string best;
+  for (fs::directory_iterator it(root, ec), end; !ec && it != end; it.increment(ec)) {
+    const std::string name = it->path().filename().u8string();
+    std::error_code entry_ec;
+    if (name.compare(0, title_id.size(), title_id) != 0 || !fs::is_directory(it->path(), entry_ec)) continue;
+    if (best.empty() || name < best) best = name;
+  }
+  return best.empty() ? fs::path() : root / fs::u8path(best);
+}
+
+std::string plan_backport_redirects(const fs::path& backport, const fs::path& app0, std::vector<BackportRedirect>* out) {
+  out->clear();
+  std::string error = plan_redirects_in(backport, app0, true, 0, out);
+  if (!error.empty()) out->clear();
+  return error;
 }
 
 std::string sandbox_lib_dir(const fs::path& sandbox_root, const std::string& title_id, std::string* error) {
@@ -71,6 +137,8 @@ void LaunchTracker::exec(const std::string& title_id, std::int64_t pid, std::int
       report.fakelib_by.clear();
       report.fakelib_error.clear();
       report.mount_ms = -1;
+      report.redirects = -1;
+      report.redirect_error.clear();
       return;
     }
   }
@@ -99,6 +167,14 @@ void LaunchTracker::fakelib(std::int64_t pid, const std::string& dir, const std:
   report->mount_ms = error.empty() ? mount_ms : -1;
 }
 
+void LaunchTracker::redirected(std::int64_t pid, std::int64_t count, const std::string& error) {
+  std::lock_guard<std::mutex> lock(mu_);
+  LaunchReport* report = by_pid(pid);
+  if (report == nullptr) return;
+  report->redirects = error.empty() ? count : -1;
+  report->redirect_error = error;
+}
+
 void LaunchTracker::exited(std::int64_t pid, std::int64_t now_ms) {
   std::lock_guard<std::mutex> lock(mu_);
   if (LaunchReport* report = by_pid(pid); report != nullptr && report->exited_at == 0) report->exited_at = now_ms;
@@ -120,7 +196,9 @@ std::string launch_report_json(const LaunchReport& report) {
   return "{\"at\":" + std::to_string(report.at) + ",\"pid\":" + std::to_string(report.pid) +
          ",\"fakelib\":\"" + json_escape(report.fakelib) + "\",\"fakelib_by\":\"" + json_escape(report.fakelib_by) +
          "\",\"fakelib_error\":\"" + json_escape(report.fakelib_error) + "\",\"mount_ms\":" +
-         std::to_string(report.mount_ms) + ",\"exited_at\":" + std::to_string(report.exited_at) + "}";
+         std::to_string(report.mount_ms) + ",\"redirects\":" + std::to_string(report.redirects) +
+         ",\"redirect_error\":\"" + json_escape(report.redirect_error) + "\",\"exited_at\":" +
+         std::to_string(report.exited_at) + "}";
 }
 
 }  // namespace panplay

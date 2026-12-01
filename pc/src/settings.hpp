@@ -45,6 +45,8 @@ struct AppSettings {
   std::uint64_t drive_reserve_gb = 200;
   // 详细日志：连逐个请求、网络连接、心跳这类排查用的细节也记。平时关着，只记启动、安装和出错。
   bool verbose_log = false;
+  // 这台主机是 PS5 Pro。查不准机型，由用户勾选；fPKG 编排里只给某种机型装的层按它挑（ADR 0014）。
+  bool console_pro = false;
 
   DriveSettings current_drive() const;
   std::string library_path() const { return current_drive().library_path; }

@@ -58,6 +58,7 @@ void read_current(const panplay::Json& json, AppSettings* settings) {
     settings->max_dictionary_mb = static_cast<std::uint64_t>(json.num("max_dictionary_mb"));
   }
   settings->verbose_log = json.boolean_or("verbose_log", false);
+  settings->console_pro = json.boolean_or("console_pro", false);
   if (json.get("drive_cap_gb") != nullptr && json.num("drive_cap_gb") > 0) {
     settings->drive_cap_gb = static_cast<std::uint64_t>(json.num("drive_cap_gb"));
   }
@@ -389,6 +390,7 @@ std::string save_settings(const AppSettings& settings) {
           (settings.lan_access ? "true" : "false") + ",\"require_code\":" + (settings.require_code ? "true" : "false") +
           ",\"max_dictionary_mb\":" + std::to_string(settings.max_dictionary_mb) +
           ",\"verbose_log\":" + (settings.verbose_log ? "true" : "false") +
+          ",\"console_pro\":" + (settings.console_pro ? "true" : "false") +
           ",\"drive_cap_gb\":" + std::to_string(settings.drive_cap_gb) +
           ",\"drive_reserve_gb\":" + std::to_string(settings.drive_reserve_gb) + "}";
   const std::filesystem::path path = settings_file_path();

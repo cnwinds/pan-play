@@ -280,7 +280,7 @@ std::string install_package(const std::string& file, const std::string& name, st
   return code == 0 ? "" : installer_error_text(code);
 }
 
-std::string package_install_status(const std::string& content_id, std::string* status, int* error_code) {
+std::string package_install_progress(const std::string& content_id, PackageProgress* progress) {
   if (!util_ready) return "安装库还没加载";
   if (util.install_status == nullptr) return "这个固件上找不到 sceAppInstUtilGetInstallStatus";
   // 结构比说明里写的大时别让系统写出界。
@@ -288,8 +288,20 @@ std::string package_install_status(const std::string& content_id, std::string* s
   auto* installed = reinterpret_cast<InstallStatus*>(buffer);
   const int code = util.install_status(content_id.c_str(), installed);
   if (code != 0) return "查安装进度返回 " + hex_code(code);
-  *status = std::string(installed->status, strnlen(installed->status, sizeof(installed->status)));
-  *error_code = installed->error_info.error_code;
+  progress->status = std::string(installed->status, strnlen(installed->status, sizeof(installed->status)));
+  progress->error_code = installed->error_info.error_code;
+  progress->downloaded = installed->downloaded_size;
+  progress->total = installed->total_size;
+  progress->promote = installed->promote_progress;
+  progress->remain_seconds = installed->remain_time;
+  return "";
+}
+
+std::string package_install_status(const std::string& content_id, std::string* status, int* error_code) {
+  PackageProgress progress;
+  if (auto error = package_install_progress(content_id, &progress); !error.empty()) return error;
+  *status = progress.status;
+  *error_code = progress.error_code;
   return "";
 }
 

@@ -1388,6 +1388,24 @@ int package_and_duplicate_test() {
       return fail(std::string("PKG 安装包失败要带上是哪组压缩包: ") + dir + " " + refused.install_package_set);
     }
     if (has_pkg(sink)) return fail(std::string("认出 PKG 之前就把它写到主机上了: ") + dir);
+
+    // 装 fPKG 时原样解压（ADR 0014）：不拒绝 PKG，压缩包里的路径原样放。
+    MemorySink raw_sink;
+    InstallRequest raw;
+    raw.source_dir = dir;
+    raw.dest_prefix = "/.panplay-pkg";
+    raw.raw = true;
+    raw.plan = InstallPlan{{sets.front()}, {}, {}};
+    const InstallResult extracted = install_game(drive, raw_sink, raw);
+    const std::string folder = std::string("/.panplay-pkg/") + (std::string(dir).find("20000") != std::string::npos ? "CUSA20000" : "CUSA20002");
+    const auto found = std::find_if(raw_sink.files.begin(), raw_sink.files.end(), [&](const auto& entry) {
+      return entry.first.rfind(folder + "/", 0) == 0 && entry.first.size() > 4 &&
+             entry.first.compare(entry.first.size() - 4, 4, ".pkg") == 0;
+    });
+    if (extracted.status != "installed" || found == raw_sink.files.end() ||
+        found->second.size != static_cast<std::int64_t>(pkg.size())) {
+      return fail(std::string("原样解压没解出 PKG: ") + dir + " " + extracted.message);
+    }
   }
 
   const auto a = pattern(3000, 12);

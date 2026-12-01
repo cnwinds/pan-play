@@ -10,6 +10,7 @@
 #include "shelf_library.hpp"
 #include "shelf_plan.hpp"
 #include "console_packages.hpp"
+#include "pkg_install.hpp"
 #include "shelf_transfer.hpp"
 
 #include "panplay/app_paths.hpp"
@@ -111,6 +112,7 @@ std::string settings_json(const AppSettings& settings) {
           "\",\"max_dictionary_mb\":" + std::to_string(settings.max_dictionary_mb) +
           ",\"default_dictionary_mb\":" + std::to_string(kDefaultMaxDictionaryMb) +
           ",\"verbose_log\":" + (settings.verbose_log ? "true" : "false") +
+          ",\"console_pro\":" + (settings.console_pro ? "true" : "false") +
           ",\"drive_cap_gb\":" + std::to_string(settings.drive_cap_gb) +
           ",\"drive_reserve_gb\":" + std::to_string(settings.drive_reserve_gb) + ",\"log_path\":\"" +
           json_escape((panplay::app_data_dir() / "panplay.log").u8string()) + "\",\"version\":\"" +
@@ -181,6 +183,7 @@ std::string apply_settings(const panplay::Json& json, AppSettings* settings) {
   settings->drive_cap_gb = cap;
   settings->drive_reserve_gb = reserve;
   if (json.get("verbose_log") != nullptr) settings->verbose_log = json.boolean_or("verbose_log", false);
+  if (json.get("console_pro") != nullptr) settings->console_pro = json.boolean_or("console_pro", false);
   return "";
 }
 
@@ -362,7 +365,7 @@ std::string json_error(const std::string& message) { return "{\"error\":\"" + pa
 std::string archive_problem(const panplay::GameFolder& game) {
   if (game.sets.empty()) return "empty";
   for (const auto& set : game.sets) {
-    if (set.format == "zip" || set.format == "rar" || set.format == "7z") return "";
+    if (set.format == "zip" || set.format == "rar" || set.format == "7z" || set.format == "pkg") return "";
   }
   return "unsupported";
 }
@@ -1108,7 +1111,9 @@ std::string layers_json(const panplay::GameFolder& game, const std::set<std::str
   };
   std::vector<Layer> layers;
   for (const auto& set : game.sets) {
-    if (set.format != "zip" && set.format != "rar" && set.format != "7z") continue;
+    if (set.format != "zip" && set.format != "rar" && set.format != "7z" && set.format != "pkg" && set.format != "files") {
+      continue;
+    }
     Layer layer{&set, panplay::archive_set_id(set), panplay::archive_folder(game.path, set.parts.front().path)};
     for (const auto& part : set.parts) layer.bytes += part.size;
     layers.push_back(std::move(layer));
@@ -1224,19 +1229,25 @@ bool clear_stale_staging(panplay::InstallSink& sink, const AppSettings& settings
   return true;
 }
 
-// 编排里只适用于某些固件的层（backport）按这台主机的固件去掉，返回记日志用的一句话，没去掉时为空。
-// 电脑上的盘游不知道主机的固件，全留着。
+// 编排里只适用于某些固件的层（backport）按这台主机的固件去掉，只给另一种机型装的层（ADR 0014）按设置里的机型去掉，
+// 返回记日志用的一句话，没去掉时为空。电脑上的盘游不知道主机的固件，按固件的全留着。
 std::string fit_plan_to_console(ShelfPlan& plan) {
+  std::string note;
+  const auto join = [](const std::vector<std::string>& names) {
+    std::string text;
+    for (const auto& name : names) text += (text.empty() ? "" : "、") + name;
+    return text;
+  };
 #if defined(PANPLAY_PS5)
-  const auto dropped = drop_layers_for_firmware(plan, firmware_major());
-  if (dropped.empty()) return "";
-  std::string names;
-  for (const auto& name : dropped) names += (names.empty() ? "" : "、") + name;
-  return "主机固件 " + firmware_text() + " 用不上，不装：" + names;
-#else
-  (void)plan;
-  return "";
+  if (const auto dropped = drop_layers_for_firmware(plan, firmware_major()); !dropped.empty()) {
+    note = "主机固件 " + firmware_text() + " 用不上，不装：" + join(dropped);
+  }
 #endif
+  const bool pro = load_settings().console_pro;
+  if (const auto dropped = drop_layers_for_console(plan, pro); !dropped.empty()) {
+    note += (note.empty() ? "" : "；") + std::string(pro ? "PS5 Pro" : "普通版 PS5") + " 用不上，不装：" + join(dropped);
+  }
+  return note;
 }
 
 std::mutex share_files_mu;
@@ -1332,7 +1343,7 @@ GameDetail read_game_detail(panplay::DrivePlugin& drive, const AppSettings& sett
   game.name = folder_name_of(path);
   game.path = path;
   game.title_id = panplay::find_title_id(game.name);
-  game.sets = panplay::group_archives(files);
+  game.sets = panplay::group_archives(files, panplay::variant_format(path) == "pkg");
   // 有编排、对得上时，列出的压缩包组、有没有更新都按编排（ADR 0012）。
   std::vector<panplay::PlanCopy> plan_copies;
   if (const ShelfVariant* planned = library ? library->variant(game.title_id, panplay::variant_format(path)) : nullptr;
@@ -1384,6 +1395,10 @@ GameDetail read_game_detail(panplay::DrivePlugin& drive, const AppSettings& sett
 #if defined(PANPLAY_PS5)
           // 编排里要在主机上安装的包还没装好：再装一次会补装（游戏文件没变的不重装）。
           if (detail.state == "installed" && pending_console_packages(path) > 0) detail.state = "update";
+          // fPKG 装的游戏在主机上被删掉了：要重新装。
+          if (panplay::installed_kind(*sink, settings.prefix(), path) == "pkg" && !console_app_installed(game.title_id)) {
+            detail.state = "install";
+          }
 #endif
           detail.installed = panplay::installed_sets(*sink, settings.prefix(), path);
         }
@@ -1460,48 +1475,20 @@ std::vector<ReviewPart> review_parts(const GameDetail& detail) {
   return out;
 }
 
-// 装的时候发现主游戏那组是 PKG 安装包：盘游装不了，自动把这个版本记成有问题，游戏库里一眼看得出来。
-// 已经评过的不覆盖。
-void review_install_package(const std::string& path, const std::string& set_id) {
-  const AppSettings settings = load_settings();
-  std::optional<GameDetail> detail = cached_game_detail(shelf_key(settings), path);
-  if (!detail || detail->fingerprint.empty()) {
-    std::string error;
-    detail = read_game_detail(*open_drive(), settings, path, std::nullopt, &error);
-    if (!error.empty()) {
-      panplay::log_warn("没能自动标记 " + path + "：" + error);
-      return;
-    }
-  }
-  const panplay::Json layers = panplay::Json::parse(detail->layers, nullptr);
-  const bool main = std::any_of(layers.array.begin(), layers.array.end(), [&](const panplay::Json& layer) {
-    return layer.str("id") == set_id && layer.str("role") == "main";
-  });
-  if (!main || detail->fingerprint.empty() || find_review(detail->fingerprint)) return;
-  GameReview review;
-  review.fingerprint = detail->fingerprint;
-  review.title_id = panplay::find_title_id(folder_name_of(path));
-  review.name = game_display_name(path);
-  review.format = review_format(path);
-  review.playable = false;
-  review.note = "是 PKG 安装包，盘游装不了（安装时自动标记）";
-#if defined(PANPLAY_PS5)
-  review.firmware = firmware_text();
-#endif
-  review.at = static_cast<std::int64_t>(std::time(nullptr));
-  review.layers = review_layers(*detail);
-  review.parts = review_parts(*detail);
-  if (const std::string error = save_review(review); !error.empty()) {
-    panplay::log_warn("没能自动标记 " + review.name + "：" + error);
-    return;
-  }
-  review_changed();
-  panplay::log_info("自动评价 " + review.name + "：有问题，" + review.note);
-}
-
 // 照编排装的游戏要在主机上安装的包，安装时对到网盘里的文件，装好、注册后取走去装。按网盘变体目录记。
 std::mutex planned_packages_mu;
 std::map<std::string, std::vector<panplay::DriveEntry>> planned_packages;
+
+// 这个游戏是按 fPKG 交给主机装的（完成标记的 kind 是 pkg，ADR 0014）：存放位置里只有完成标记，游戏在主机的安装目录里。
+bool installed_as_package(const AppSettings& settings, const std::string& path) {
+  panplay::Destination destination;
+  std::string error;
+  if (settings.dest().empty() || !panplay::parse_destination(settings.dest(), &destination, &error)) return false;
+  auto sink = panplay::open_destination(destination, &error);
+  return sink && panplay::installed_kind(*sink, settings.prefix(), path) == "pkg";
+}
+
+bool installed_as_package(const std::string& path) { return installed_as_package(load_settings(), path); }
 
 #if defined(PANPLAY_PS5)
 // 主机上装到本机文件夹的游戏才能注册到主机桌面。
@@ -1533,6 +1520,18 @@ std::string console_json(const std::string& path, const std::string& game_dir) {
          ",\"mounted\":" + (title.mounted ? "true" : "false") + ",\"files_ok\":" + (title.files_ok ? "true" : "false") +
          ",\"problem\":\"" + json_escape(title.problem) + "\",\"error\":\"" + json_escape(error) + "\",\"fakelib\":\"" +
          json_escape(title.fakelib) + "\",\"fakelib_by\":\"" + json_escape(title.fakelib_by) + "\",\"launch\":" +
+         (launch ? panplay::launch_report_json(*launch) : "null") + "}";
+}
+
+// fPKG 装的游戏由主机自己注册、挂载，只看它还在不在主机上。
+std::string package_console_json(const std::string& title_id) {
+  using panplay::json_escape;
+  const bool present = console_app_installed(title_id);
+  const auto launch = title_id.empty() ? std::nullopt : panplay::game_launches().last(title_id);
+  return "{\"title_id\":\"" + json_escape(title_id) + "\",\"registered\":" + (present ? "true" : "false") +
+         ",\"mounted\":" + (present ? "true" : "false") + ",\"files_ok\":true,\"problem\":\"" +
+         (present ? "" : "主机上已经没有这款游戏了，重新安装就好") +
+         "\",\"error\":\"\",\"fakelib\":\"\",\"fakelib_by\":\"\",\"package\":true,\"launch\":" +
          (launch ? panplay::launch_report_json(*launch) : "null") + "}";
 }
 
@@ -1613,6 +1612,11 @@ void install_console_side_packages(const std::string& path) {
 void announce_installed(const std::string& path, bool registered) {
   const std::string game_dir = console_game_dir(load_settings(), path);
   if (game_dir.empty()) return;
+  if (installed_as_package(path)) {
+    const std::string title_id = panplay::find_title_id(folder_name_of(path));
+    notify_game_installed(title_id, true, game_display_name(path), "/user/appmeta/" + title_id + "/icon0.png");
+    return;
+  }
   const ConsoleTitle title = inspect_console_title(game_dir);
   const std::string icon = registered && !title.title_id.empty() ? "/user/appmeta/" + title.title_id + "/icon0.png"
                                                                   : game_dir + "/sce_sys/icon0.png";
@@ -1721,7 +1725,7 @@ std::string one_game_json(const std::string& path, bool cached) {
 #if defined(PANPLAY_PS5)
     const std::string game_dir = console_game_dir(settings, path);
     if (!game_dir.empty() && (state == "installed" || state == "update")) {
-      json += ",\"console\":" + console_json(path, game_dir);
+      json += ",\"console\":" + (installed_as_package(settings, path) ? package_console_json(title_id) : console_json(path, game_dir));
     }
 #endif
     const auto review = find_review(detail->fingerprint);
@@ -1833,7 +1837,9 @@ std::unique_ptr<panplay::InstallSink> open_sink(const AppSettings& settings, std
 }
 
 // 盘架给这种格式排了编排、网盘里的文件都对得上时照编排装（ADR 0012）。对不上时告诉盘架重新分析，这次照旧按规则装。
-std::optional<panplay::InstallPlan> install_plan_for(panplay::DrivePlugin& drive, const std::string& path) {
+// shelf_plan 给了时写上按这台主机去掉不适用的层以后的完整编排，fPKG 编排要按它的各层角色装。
+std::optional<panplay::InstallPlan> install_plan_for(panplay::DrivePlugin& drive, const std::string& path,
+                                                     ShelfPlan* shelf_plan = nullptr) {
   const auto library = shelf_library();
   const ShelfVariant* variant =
       library ? library->variant(panplay::find_title_id(folder_name_of(path)), panplay::variant_format(path)) : nullptr;
@@ -1859,9 +1865,32 @@ std::optional<panplay::InstallPlan> install_plan_for(panplay::DrivePlugin& drive
     return std::nullopt;
   }
   panplay::log_info("照盘架的编排（第 " + std::to_string(variant->plan->rev) + " 版）装：" +
-                    std::to_string(resolved.plan.layers.size()) + " 层压缩包，放 " +
+                    std::to_string(resolved.plan.layers.size()) + (full->kind == "pkg" ? " 层 fPKG" : " 层压缩包") + "，放 " +
                     std::to_string(resolved.plan.copies.size()) + " 个文件");
+  if (shelf_plan != nullptr) *shelf_plan = std::move(*full);
   return std::move(resolved.plan);
+}
+
+// fPKG 资源交给主机的安装接口装（ADR 0014）。steps 是要装的各组；存放位置要是主机上的文件夹。
+panplay::InstallResult run_pkg_install(std::shared_ptr<panplay::DrivePlugin> drive, panplay::InstallSink& sink,
+                                       const AppSettings& settings, const std::string& path, std::vector<PkgStep> steps,
+                                       panplay::CancelToken* cancel) {
+  PkgInstallRequest request;
+  request.source_dir = path;
+  request.steps = std::move(steps);
+  request.local_root = settings.target == "local" ? settings.local_dir : "";
+  request.prefix = settings.prefix();
+  request.on_progress = publish_progress;
+  request.cancel = cancel;
+  request.download.memory = download_memory();
+  request.max_dictionary = settings.max_dictionary_mb << 20;
+  request.skip_sets = load_skipped_sets(path);
+  std::string roles;
+  for (const auto& step : request.steps) roles += (roles.empty() ? "" : "、") + step.role + " " + step.set.parts.front().name;
+  panplay::log_info("按 fPKG 装 " + path + "：" + roles);
+  auto result = install_pkg_game(std::move(drive), sink, request);
+  save_download_memory();
+  return result;
 }
 
 panplay::InstallResult run_install(const std::string& path, panplay::CancelToken* cancel) {
@@ -1917,14 +1946,48 @@ panplay::InstallResult run_install(const std::string& path, panplay::CancelToken
       request.skip_sets = load_skipped_sets(path);
       request.max_dictionary = settings.max_dictionary_mb << 20;
       request.download.memory = download_memory();
-      request.plan = install_plan_for(*drive, path);
+      ShelfPlan shelf_plan;
+      request.plan = install_plan_for(*drive, path, &shelf_plan);
       if (request.plan) {
         note_console_packages(path, request.plan->packages);
         std::lock_guard<std::mutex> lock(planned_packages_mu);
         planned_packages[path] = request.plan->packages;
       }
-      result = panplay::install_game(*drive, *sink, request);
-      save_download_memory();
+      // fPKG 格式、fPKG 编排、以前按 fPKG 装过的，都交给主机的安装接口装（ADR 0014）。
+      const bool pkg_variant = panplay::variant_format(path) == "pkg";
+      const auto package_steps = [&]() -> std::vector<PkgStep> {
+        if (request.plan && shelf_plan.kind == "pkg") return plan_pkg_steps(shelf_plan, request.plan->layers);
+        if (request.plan) return guess_pkg_steps(request.plan->layers);
+        const auto files = panplay::collect_archives(*drive, path, &error);
+        return error.empty() ? guess_pkg_steps(panplay::group_archives(files, pkg_variant)) : std::vector<PkgStep>{};
+      };
+      const auto install_packages = [&]() {
+        auto steps = package_steps();
+        if (!error.empty()) {
+          panplay::InstallResult failed;
+          failed.status = "error";
+          failed.message = error;
+          failed.auto_resume = true;
+          return failed;
+        }
+        return run_pkg_install(drive, *sink, settings, path, std::move(steps), cancel);
+      };
+      if (pkg_variant || (request.plan && shelf_plan.kind == "pkg") ||
+          panplay::installed_kind(*sink, settings.prefix(), path) == "pkg") {
+        result = install_packages();
+      } else {
+        result = panplay::install_game(*drive, *sink, request);
+        save_download_memory();
+#if defined(PANPLAY_PS5)
+        // 压缩包里装的是 PKG 安装包（格式标错了）：告诉盘架重新分析，这次先清掉解到一半的文件，改成交给主机安装。
+        if (result.status == "error" && !result.install_package_set.empty() && settings.target == "local") {
+          panplay::log_info(path + " 的压缩包里是 PKG 安装包，改按 fPKG 交给主机安装");
+          report_to_shelf(path, "install_failed", result.message);
+          panplay::discard_install(*sink, settings.prefix(), path);
+          return install_packages();
+        }
+#endif
+      }
       // 照编排装，失败原因在压缩包或编排上（不是网络、内存、空间这些）时告诉盘架重新分析。
       if (request.plan && result.status == "error" && !result.auto_resume && !panplay::is_disk_full_error(result.message) &&
           result.message.find("字典") == std::string::npos && result.message.find("内存不够") == std::string::npos &&
@@ -2018,20 +2081,27 @@ void queue_worker() {
     panplay::InstallResult result = install_with_auto_resume(path, *cancel);
     usage_install_stopped(path);
     if (result.status == "interrupted" && cancel->cancelled()) {
-      result.message = "已暂停，已装好 " + std::to_string(result.files_done) + " 个文件，点继续接着装";
+      result.message = result.files_done > 0
+                           ? "已暂停，已装好 " + std::to_string(result.files_done) + " 个文件，点继续接着装"
+                           : "已暂停，点继续接着装";
     }
     panplay::log_line(result.status == "error" ? panplay::LogLevel::warn : panplay::LogLevel::info,
                       "安装结束 " + path + "：" + result.status + " " + result.message + "，" + panplay::memory_summary());
     if (result.status == "installed" || result.status == "already") {
       forget_install_progress(path);
 #if defined(PANPLAY_PS5)
-      const bool registered = register_after_install(path, result.status == "installed");
-      if (registered) install_console_side_packages(path);
-      if (result.status == "installed") announce_installed(path, registered);
+      // fPKG 是主机自己装好、自己放上桌面的，不用注册，激活包照样装。
+      if (installed_as_package(path)) {
+        install_console_side_packages(path);
+        if (result.status == "installed") announce_installed(path, true);
+      } else {
+        const bool registered = register_after_install(path, result.status == "installed");
+        if (registered) install_console_side_packages(path);
+        if (result.status == "installed") announce_installed(path, registered);
+      }
 #endif
     } else {
       save_install_progress(path, progress_of(result));
-      if (!result.install_package_set.empty()) review_install_package(path, result.install_package_set);
     }
     forget_game_detail(path);
     refresh_shelf_placement();
@@ -3133,13 +3203,20 @@ void handle_client(SOCKET client, bool local_peer) {
 #if defined(PANPLAY_PS5)
         // 游戏开着时删文件，游戏会崩；ShadowMountPlus 管着、主机上没挂盘游的挂载时，卸挂载那一步也拦不住，所以先查一次。
         const std::string game_dir = console_game_dir(settings, path);
-        running = !game_dir.empty() && console_title_running(game_dir);
-        // 先从主机注销、卸掉挂载，注销不成就不删文件，免得留下打不开的图标。
-        if (!running && whole && !game_dir.empty()) {
-          error = unregister_console_title(game_dir);
+        if (whole && panplay::installed_kind(*sink, settings.prefix(), path) == "pkg") {
+          // fPKG 装的游戏从主机上卸载（连同补丁、放进 backports 的文件），卸掉了再删完成标记。
+          error = uninstall_pkg_title(panplay::find_title_id(folder_name_of(path)));
           running = error == kTitleBusyError;
-          if (!error.empty()) error = "没能从主机注销，先不删除：" + error;
-          remember_console_error(path, "");
+          if (!error.empty() && !running) error = "没能从主机上卸载，先不删除：" + error;
+        } else {
+          running = !game_dir.empty() && console_title_running(game_dir);
+          // 先从主机注销、卸掉挂载，注销不成就不删文件，免得留下打不开的图标。
+          if (!running && whole && !game_dir.empty()) {
+            error = unregister_console_title(game_dir);
+            running = error == kTitleBusyError;
+            if (!error.empty()) error = "没能从主机注销，先不删除：" + error;
+            remember_console_error(path, "");
+          }
         }
         if (running) error = "「" + game_display_name(path) + "」正在主机上运行，先在主机上关掉游戏再删除";
 #endif

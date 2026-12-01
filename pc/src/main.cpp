@@ -16,6 +16,8 @@
 #include "settings.hpp"
 #include "shelf_transfer.hpp"
 #include "console_packages.hpp"
+#include "pkg_install.hpp"
+#include "pkg_server.hpp"
 
 #include <chrono>
 #include <cstdlib>
@@ -475,6 +477,8 @@ int main(int argc, char** argv) {
     if (const int store = panplay::run_store_meta_self_test()) return store;
     if (const int launch = panplay::run_game_launch_self_test()) return launch;
     if (const int sink = panplay::run_install_sink_self_test()) return sink;
+    if (const int server = run_package_server_self_test()) return server;
+    if (const int package = run_pkg_install_self_test()) return package;
     return panplay::run_install_pipeline_self_test();
   }
   if (command == "dummy-ftp" && argc >= 4) {

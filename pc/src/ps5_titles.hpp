@@ -45,11 +45,21 @@ void clear_stray_titles();
 // ShadowMountPlus 在运行时注册、挂载都交给它，盘游不动手，免得两边抢同一个游戏。
 bool shadowmount_running();
 
+// 主机上装着这款游戏的安装包版（PKG 装好的，user/app/<ID>/app.pkg 在）。
+bool console_app_installed(const std::string& title_id);
+
 // 按线程名找进程，返回第一个对上的进程号，找不到时为 -1。
 int find_process(std::initializer_list<const char*> thread_names);
 
-// 游戏启动时谁把 fakelib 叠到沙盒上：ShadowMountPlus 或 BackPork 在运行时交给它们，否则是 panplay。
+// Kraken Mount 在运行：线程名对得上，或者本机 10101 端口回的版本里带 kraken_mount_version。结果记 5 秒。
+bool kraken_running();
+
+// 游戏启动时谁把 fakelib 叠到沙盒上：ShadowMountPlus、Kraken Mount 或 BackPork 在运行时交给它们，否则是 panplay。
 std::string fakelib_mounter();
+
+// 已安装游戏启动时谁把 backport 的散文件放进沙盒 /app0（见 docs/adr/0015）：ShadowMountPlus 或 Kraken Mount
+// 在运行时交给它们，否则是 panplay。BackPork 不做这件事。
+std::string backport_redirector();
 
 // 盘游注册的游戏（mount.lnk 在、不是正式版）的游戏目录，别的为空。
 std::string managed_game_source(const std::string& title_id);

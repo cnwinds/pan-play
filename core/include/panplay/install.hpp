@@ -72,6 +72,8 @@ struct InstallRequest {
   std::uint64_t max_dictionary = 0;
   // 写盘交给另一个线程，解压不用等写完；排队的数据最多这么多字节。0 是解压线程自己同步写。
   std::size_t write_behind_bytes = 32u << 20;
+  // 原样解压：不找游戏根目录、压缩包里有 PKG 安装包也照样解。装 fPKG 时先把压缩包里的 PKG 解出来用（ADR 0014）。
+  bool raw = false;
 };
 
 struct Destination {
@@ -120,6 +122,8 @@ struct RarExtract {
   std::uint64_t max_dictionary = 0;
   // 上次装到一半时已经建好的目录（带暂存前缀），从续装点接着读时用来补全条目清单。
   const std::vector<std::string>* finished_dirs = nullptr;
+  // 压缩包里的 PKG 安装包照样解出来，不当作装不了。
+  bool allow_packages = false;
 };
 
 // 一遍读完整组分卷：全部解压到暂存区，同时把压缩包里的条目按原路径记到 listed。
@@ -207,6 +211,16 @@ std::vector<std::string> installed_sets(InstallSink& sink, const std::string& de
 // 这款游戏装好的是哪种格式（variant_format）。没装好时为空 optional；旧版本装的、从没分格式的游戏目录装的也为空 optional，
 // 这两种和哪种格式都对得上。
 std::optional<std::string> installed_variant(InstallSink& sink, const std::string& dest_prefix, const std::string& source_dir);
+// 完成标记里的 kind："pkg" 是交给主机安装的 fPKG（ADR 0014），游戏在主机的安装目录里、存放位置只有完成标记；
+// 解压到存放位置的游戏、没装好时为空。
+std::string installed_kind(InstallSink& sink, const std::string& dest_prefix, const std::string& source_dir);
+// fPKG 装好的各个包在主机上的内容 ID。
+std::vector<std::string> installed_content_ids(InstallSink& sink, const std::string& dest_prefix,
+                                               const std::string& source_dir);
+// fPKG 交给主机装好后写完成标记：sets 是装过的各组（按安装顺序），和压缩包游戏一样按它们认出有没有新补丁。
+std::string write_package_marker(InstallSink& sink, const std::string& dest_prefix, const std::string& source_dir,
+                                 const std::string& plugin, const std::vector<ArchiveSet>& sets,
+                                 const std::vector<std::string>& content_ids);
 // 删掉没装完的游戏留在暂存区的全部文件，之后只能从头装。已经装好的游戏不受影响。
 std::string discard_install(InstallSink& sink, const std::string& dest_prefix, const std::string& source_dir);
 // 从存放位置删掉这个游戏的整个文件夹，连同没装完时留下的暂存文件。

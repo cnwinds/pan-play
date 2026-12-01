@@ -527,9 +527,10 @@ std::optional<bool> marker_current(InstallSink& sink, const std::string& dest_pr
   if (!marker_has_copies(marker, copies)) return false;
   std::vector<ArchiveSet> installable;
   for (const auto& set : sets) {
-    if ((set.format == "zip" || set.format == "rar" || set.format == "7z") && skip_sets.count(archive_set_id(set)) == 0) {
-      installable.push_back(set);
-    }
+    // pkg、files 是 fPKG 变体里的裸 PKG 和 backport 文件，只出现在 fPKG 变体里（ADR 0014）。
+    const bool known = set.format == "zip" || set.format == "rar" || set.format == "7z" || set.format == "pkg" ||
+                       set.format == "files";
+    if (known && skip_sets.count(archive_set_id(set)) == 0) installable.push_back(set);
   }
   return installable.empty() || marker.str("source") == source_signature(installable);
 }
@@ -563,6 +564,45 @@ std::optional<std::string> installed_variant(InstallSink& sink, const std::strin
   Json marker;
   if (!read_marker(sink, dest_prefix, source_dir, &marker)) return std::nullopt;
   return marker_variant(marker);
+}
+
+std::string installed_kind(InstallSink& sink, const std::string& dest_prefix, const std::string& source_dir) {
+  Json marker;
+  if (!read_marker(sink, dest_prefix, source_dir, &marker)) return "";
+  return marker.str("kind");
+}
+
+std::vector<std::string> installed_content_ids(InstallSink& sink, const std::string& dest_prefix,
+                                               const std::string& source_dir) {
+  std::vector<std::string> ids;
+  Json marker;
+  if (!read_marker(sink, dest_prefix, source_dir, &marker)) return ids;
+  if (const Json* list = marker.get("content_ids")) {
+    for (const auto& item : list->array) {
+      if (!item.text.empty()) ids.push_back(item.text);
+    }
+  }
+  return ids;
+}
+
+std::string write_package_marker(InstallSink& sink, const std::string& dest_prefix, const std::string& source_dir,
+                                 const std::string& plugin, const std::vector<ArchiveSet>& sets,
+                                 const std::vector<std::string>& content_ids) {
+  const std::string folder = install_folder(source_dir);
+  if (folder.empty()) return "游戏目录名不能作为存放目录";
+  std::string json = "{\"content_ids\":[";
+  for (std::size_t i = 0; i < content_ids.size(); ++i) json += (i ? ",\"" : "\"") + json_escape(content_ids[i]) + "\"";
+  json += "],\"entries\":[],\"kind\":\"pkg\",\"layers\":[";
+  for (std::size_t i = 0; i < sets.size(); ++i) {
+    json += std::string(i ? "," : "") + "{\"param\":false,\"source\":\"" + json_escape(archive_set_id(sets[i])) + "\"}";
+  }
+  json += "],\"plugin\":\"" + json_escape(plugin) + "\",\"source\":\"" + json_escape(source_signature(sets)) +
+          "\",\"title_id\":\"" + json_escape(find_title_id(base_name(game_dir_of(source_dir)))) + "\",\"variant\":\"" +
+          json_escape(variant_format(source_dir)) + "\"}";
+  const std::string dir = join_storage_path(dest_prefix, folder);
+  if (auto error = sink.ensure_dir(dir); !error.empty()) return error;
+  return sink.store(join_storage_path(dir, ".panplay-done.json"), reinterpret_cast<const std::uint8_t*>(json.data()),
+                    json.size());
 }
 
 std::string discard_install(InstallSink& sink, const std::string& dest_prefix, const std::string& source_dir) {
@@ -715,6 +755,7 @@ InstallResult install_layers(DrivePlugin& drive, InstallSink& sink, const Instal
       return fail(zip_error);
     }
     for (auto& member : source.members) member.staged = source.prefix + member.name;
+    if (request.raw) continue;
     const bool any_sys = std::any_of(source.members.begin(), source.members.end(),
                                      [](const Member& member) { return in_sce_sys(member.name); });
     for (const auto& member : source.members) {
@@ -843,6 +884,7 @@ InstallResult install_layers(DrivePlugin& drive, InstallSink& sink, const Instal
         report(phase);
       };
       options.on_entry = enter_entry;
+      options.allow_packages = request.raw;
       std::vector<ListedRarEntry> listed;
       const std::string rar_error = extract_rar_entries(drive, sink, source.set->parts, options, &done, &listed);
       result.files_done = static_cast<int>(done.size());
@@ -858,6 +900,7 @@ InstallResult install_layers(DrivePlugin& drive, InstallSink& sink, const Instal
         member.uncomp_size = entry.size;
         source.members.push_back(std::move(member));
       }
+      if (request.raw) return "";
       return find_game_root(source.members, &source.root, &source.has_param);
     }
     if (source.sevenzip) {

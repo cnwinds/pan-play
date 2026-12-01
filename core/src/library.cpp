@@ -146,10 +146,13 @@ std::string variant_format(const std::string& path) {
 
 int variant_rank(const std::string& format) {
   if (format == "folder") return 0;
-  if (format == "zstd") return 1;
-  if (format == "exfat") return 2;
-  return format.empty() ? 4 : 3;
+  if (format == "pkg") return 1;
+  if (format == "zstd") return 2;
+  if (format == "exfat") return 3;
+  return format.empty() ? 5 : 4;
 }
+
+bool is_package_name(const std::string& name) { return ends_with(lower_copy(name), ".pkg"); }
 
 std::string game_dir_of(const std::string& path) {
   if (variant_format(path).empty()) return path;
@@ -160,7 +163,7 @@ std::string game_dir_of(const std::string& path) {
   return slash == 0 ? "/" : trimmed.substr(0, slash);
 }
 
-std::vector<ArchiveSet> group_archives(const std::vector<DriveEntry>& files) {
+std::vector<ArchiveSet> group_archives(const std::vector<DriveEntry>& files, bool packages) {
   std::set<std::string> z_stems;
   std::set<std::string> old_rar_stems;
   for (const auto& file : files) {
@@ -180,6 +183,10 @@ std::vector<ArchiveSet> group_archives(const std::vector<DriveEntry>& files) {
   std::vector<Item> items;
   int single = 0;
   for (const auto& file : files) {
+    if (packages && is_package_name(file.name)) {
+      items.push_back(Item{file, "single:" + std::to_string(single++), 0, "pkg"});
+      continue;
+    }
     if (!is_archive_name(file.name)) continue;
     Item item;
     item.entry = file;
@@ -246,9 +253,11 @@ std::vector<ArchiveSet> group_archives(const std::vector<DriveEntry>& files) {
 
 namespace {
 
-// entries 是已经列出的 dir 下的子项，只再列各个子目录。
+// entries 是已经列出的 dir 下的子项，只再列各个子目录。fPKG 变体连 .pkg 一起收。
 std::vector<DriveEntry> archives_in(DrivePlugin& drive, const std::string& dir, const std::vector<DriveEntry>& entries,
                                     std::string* error) {
+  const bool packages = variant_format(dir) == "pkg";
+  const auto wanted = [&](const std::string& name) { return is_archive_name(name) || (packages && is_package_name(name)); };
   std::vector<DriveEntry> files;
   for (const auto& entry : entries) {
     const std::string path = entry.path.empty() ? join_storage_path(dir, entry.name) : entry.path;
@@ -257,11 +266,11 @@ std::vector<DriveEntry> archives_in(DrivePlugin& drive, const std::string& dir, 
       const auto nested = drive.list(path, error);
       if (error && !error->empty()) return {};
       for (auto nested_entry : nested) {
-        if (nested_entry.is_dir || !is_archive_name(nested_entry.name)) continue;
+        if (nested_entry.is_dir || !wanted(nested_entry.name)) continue;
         if (nested_entry.path.empty()) nested_entry.path = join_storage_path(path, nested_entry.name);
         files.push_back(std::move(nested_entry));
       }
-    } else if (is_archive_name(entry.name)) {
+    } else if (wanted(entry.name)) {
       DriveEntry copy = entry;
       if (copy.path.empty()) copy.path = path;
       files.push_back(std::move(copy));

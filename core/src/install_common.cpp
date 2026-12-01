@@ -141,7 +141,7 @@ constexpr char kInstallPackagePrefix[] = "这是 PKG 安装包（";
 std::string install_package_error(const std::string& name) {
   const auto slash = name.find_last_of('/');
   return kInstallPackagePrefix + (slash == std::string::npos ? name : name.substr(slash + 1)) +
-         "），要在主机上用安装包工具安装；盘游和 ShadowMountPlus 只能用解压好的游戏文件夹";
+         "），要交给主机的安装接口装：用主机上运行的盘游装";
 }
 
 bool is_install_package_error(const std::string& message) {

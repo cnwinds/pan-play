@@ -20,12 +20,15 @@ struct ShelfPlanFile {
 };
 
 struct ShelfPlanLayer {
+  // main、patch；fPKG 编排（kind 是 pkg）还有 dlc，和 backport（放进 /data/homebrew/backports/<ID> 的文件）。
   std::string role;
   std::string name;
   std::vector<ShelfPlanFile> files;
   // 只适用于这些主机固件主版本的层（backport），0 是这一头不限；两头都是 0 时哪种固件都装。
   int firmware_min = 0;
   int firmware_max = 0;
+  // 只给普通版（standard）或 Pro 版（pro）主机装的层，空的是都装。
+  std::string console;
 };
 
 struct ShelfPlanCopy {
@@ -35,6 +38,8 @@ struct ShelfPlanCopy {
 
 struct ShelfPlan {
   int rev = 0;
+  // "pkg"：fPKG 资源，各层是要交给主机安装的 PKG（或装着 PKG 的压缩包），见 ADR 0014。空的是解压到游戏目录的资源。
+  std::string kind;
   // 按叠放顺序，第一层是主游戏。资源库里只有摘要时为空，要用 load_shelf_plan 取完整的。
   std::vector<ShelfPlanLayer> layers;
   std::vector<ShelfPlanCopy> copies;
@@ -49,7 +54,7 @@ struct ShelfPlan {
 };
 
 struct ShelfVariant {
-  // folder、zstd、exfat、unknown，网盘里分别放在 @folder、@zstd、@exfat、@other。
+  // folder、pkg、zstd、exfat、unknown，网盘里分别放在 @folder、@pkg、@zstd、@exfat、@other。
   std::string format;
   std::string surl;
   std::string pwd;
@@ -110,6 +115,8 @@ std::optional<ShelfPlan> load_shelf_plan(panplay::DrivePlugin& drive, const std:
 
 // 去掉不适用于这台主机固件主版本的层（主游戏不动），返回去掉的层名。firmware_major 为 0（不知道主机固件）时什么都不去。
 std::vector<std::string> drop_layers_for_firmware(ShelfPlan& plan, unsigned firmware_major);
+// 去掉只给另一种主机（普通版、Pro 版）装的层（主游戏不动），返回去掉的层名。
+std::vector<std::string> drop_layers_for_console(ShelfPlan& plan, bool pro);
 
 // 资源库格式（unknown）和网盘里变体目录名（@other）互换。
 std::string shelf_variant_dir(const std::string& format);

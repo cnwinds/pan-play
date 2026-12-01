@@ -625,7 +625,7 @@ std::string extract_pass(DrivePlugin& drive, InstallSink& sink, const std::vecto
     const bool directory = (header.Flags & RHDF_DIRECTORY) != 0 || (!name.empty() && name.back() == '/');
     const std::uint64_t size = unpacked_size(header);
     seen_sys = seen_sys || in_sce_sys(name);
-    if (!directory && !seen_sys && is_install_package(name, static_cast<std::int64_t>(size))) {
+    if (!options.allow_packages && !directory && !seen_sys && is_install_package(name, static_cast<std::int64_t>(size))) {
       failure = install_package_error(name);
       break;
     }

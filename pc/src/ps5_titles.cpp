@@ -7,10 +7,14 @@
 #include "panplay/trace.hpp"
 #include "ps5_appinst.hpp"
 
+#include <arpa/inet.h>
 #include <fcntl.h>
+#include <netinet/in.h>
+#include <poll.h>
 #include <sys/ioctl.h>
 #include <sys/mount.h>
 #include <sys/param.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/sysctl.h>
 #include <sys/types.h>
@@ -20,6 +24,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cerrno>
+#include <chrono>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -27,6 +32,7 @@
 #include <fstream>
 #include <initializer_list>
 #include <iterator>
+#include <mutex>
 #include <vector>
 
 namespace fs = std::filesystem;
@@ -747,11 +753,83 @@ int find_process(std::initializer_list<const char*> thread_names) {
 
 bool shadowmount_running() { return find_process({"shadowmountplus.elf", "shadowmount.elf"}) > 0; }
 
+bool console_app_installed(const std::string& title_id) { return valid_title_id(title_id) && official_install(title_id); }
+
 bool backpork_running() { return find_process({"backpork.elf"}) > 0; }
+
+namespace {
+
+// ShadowMountPlus 的接口端口；Kraken Mount 也在本机这个端口上回答，版本里带 kraken_mount_version。
+constexpr std::uint16_t kSmpApiPort = 10101;
+
+bool kraken_answers() {
+  const int fd = socket(AF_INET, SOCK_STREAM, 0);
+  if (fd < 0) return false;
+  const auto finish = [fd](bool result) {
+    close(fd);
+    return result;
+  };
+#if defined(SO_NOSIGPIPE)
+  const int on = 1;
+  setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &on, sizeof(on));
+#endif
+  fcntl(fd, F_SETFL, fcntl(fd, F_GETFL, 0) | O_NONBLOCK);
+  sockaddr_in addr{};
+  addr.sin_family = AF_INET;
+  addr.sin_port = htons(kSmpApiPort);
+  addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  if (connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
+    if (errno != EINPROGRESS) return finish(false);
+    pollfd wait{fd, POLLOUT, 0};
+    int failure = 0;
+    socklen_t length = sizeof(failure);
+    if (poll(&wait, 1, 300) != 1 || getsockopt(fd, SOL_SOCKET, SO_ERROR, &failure, &length) != 0 || failure != 0) {
+      return finish(false);
+    }
+  }
+  const std::string request =
+      "POST /api/v1/version HTTP/1.0\r\nHost: 127.0.0.1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+  if (send(fd, request.data(), request.size(), 0) != static_cast<ssize_t>(request.size())) return finish(false);
+  std::string reply;
+  char buffer[2048];
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
+  while (reply.size() < 16384 && std::chrono::steady_clock::now() < deadline) {
+    pollfd wait{fd, POLLIN, 0};
+    if (poll(&wait, 1, 100) <= 0) continue;
+    const ssize_t got = recv(fd, buffer, sizeof(buffer), 0);
+    if (got <= 0) break;
+    reply.append(buffer, static_cast<std::size_t>(got));
+    if (reply.find("kraken_mount_version") != std::string::npos) return finish(true);
+  }
+  return finish(false);
+}
+
+}  // namespace
+
+bool kraken_running() {
+  static std::mutex mu;
+  static std::chrono::steady_clock::time_point checked;
+  static bool known = false;
+  static bool running = false;
+  std::lock_guard<std::mutex> lock(mu);
+  const auto now = std::chrono::steady_clock::now();
+  if (known && now - checked < std::chrono::seconds(5)) return running;
+  running = find_process({"kraken-mount.elf", "kraken-mount"}) > 0 || kraken_answers();
+  checked = now;
+  known = true;
+  return running;
+}
 
 std::string fakelib_mounter() {
   if (shadowmount_running()) return "ShadowMountPlus";
+  if (kraken_running()) return "Kraken Mount";
   if (backpork_running()) return "BackPork";
+  return "panplay";
+}
+
+std::string backport_redirector() {
+  if (shadowmount_running()) return "ShadowMountPlus";
+  if (kraken_running()) return "Kraken Mount";
   return "panplay";
 }
 

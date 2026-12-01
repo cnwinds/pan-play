@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <optional>
 #include <set>
 
 namespace {
@@ -37,6 +38,24 @@ void collect(panplay::DrivePlugin& drive, const std::string& dir, const std::str
     copy.path = path;
     out->push_back({std::move(copy), child});
   }
+}
+
+// 编排里的一层认成一组。fPKG 编排（kind 为 pkg）里一层可以是几个 PKG（每个单独装，合成一组 pkg），
+// backport 层还可以是不压缩的散文件（files）。认不成一组时为空。
+std::optional<panplay::ArchiveSet> group_layer(std::vector<panplay::DriveEntry> parts, bool packages) {
+  if (packages && !parts.empty() &&
+      std::all_of(parts.begin(), parts.end(), [](const panplay::DriveEntry& part) { return panplay::is_package_name(part.name); })) {
+    std::stable_sort(parts.begin(), parts.end(), [](const panplay::DriveEntry& left, const panplay::DriveEntry& right) {
+      return panplay::natural_compare(left.name, right.name) < 0;
+    });
+    return panplay::ArchiveSet{"pkg", std::move(parts)};
+  }
+  const auto sets = panplay::group_archives(parts);
+  if (sets.size() == 1 && sets.front().parts.size() == parts.size()) return sets.front();
+  const bool loose = std::none_of(parts.begin(), parts.end(),
+                                  [](const panplay::DriveEntry& part) { return panplay::is_package_name(part.name); });
+  if (packages && sets.empty() && loose && !parts.empty()) return panplay::ArchiveSet{"files", std::move(parts)};
+  return std::nullopt;
 }
 
 }  // namespace
@@ -73,12 +92,12 @@ ResolvedPlan resolve_plan(panplay::DrivePlugin& drive, const std::string& varian
     }
     if (parts.size() != layer.files.size()) continue;
     // 卷序和格式按盘游自己的规则认，一层只能是一组。
-    const auto sets = panplay::group_archives(parts);
-    if (sets.size() != 1 || sets.front().parts.size() != parts.size()) {
+    auto set = group_layer(std::move(parts), plan.kind == "pkg");
+    if (!set) {
       resolved.missing.push_back(layer.name + "（分卷认不成一组）");
       continue;
     }
-    resolved.plan.layers.push_back(sets.front());
+    resolved.plan.layers.push_back(std::move(*set));
   }
   for (const auto& copy : plan.copies) {
     if (const auto* found = match(copy.from)) resolved.plan.copies.push_back({*found, copy.to});
@@ -103,8 +122,7 @@ std::vector<panplay::ArchiveSet> plan_archive_sets(const std::string& variant_di
       entry.content_hash = lower(file.md5);
       parts.push_back(std::move(entry));
     }
-    const auto sets = panplay::group_archives(parts);
-    if (sets.size() == 1 && sets.front().parts.size() == parts.size()) layers.push_back(sets.front());
+    if (auto set = group_layer(std::move(parts), plan.kind == "pkg")) layers.push_back(std::move(*set));
   }
   return layers;
 }
@@ -133,5 +151,5 @@ std::vector<panplay::ArchiveSet> share_archive_sets(const std::string& variant_d
     entry.content_hash = file.content_hash;
     entries.push_back(std::move(entry));
   }
-  return panplay::group_archives(entries);
+  return panplay::group_archives(entries, panplay::variant_format(variant_dir) == "pkg");
 }

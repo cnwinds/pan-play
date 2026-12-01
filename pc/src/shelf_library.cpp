@@ -148,6 +148,7 @@ std::optional<ShelfPlan> parse_plan(const panplay::Json* json) {
   if (json == nullptr || json->type != panplay::Json::Type::object) return std::nullopt;
   ShelfPlan plan;
   plan.rev = static_cast<int>(json->num("rev"));
+  plan.kind = json->str("kind");
   const panplay::Json* layer_list = json->get("layers");
   const bool summary = layer_list == nullptr || layer_list->array.empty() ||
                        layer_list->array.front().type != panplay::Json::Type::object;
@@ -171,6 +172,7 @@ std::optional<ShelfPlan> parse_plan(const panplay::Json* json) {
         layer.firmware_min = static_cast<int>(firmware->num("min"));
         layer.firmware_max = static_cast<int>(firmware->num("max"));
       }
+      layer.console = item.str("console");
       if (layer.files.empty()) return std::nullopt;
       plan.layers.push_back(std::move(layer));
     }
@@ -272,6 +274,23 @@ std::vector<std::string> drop_layers_for_firmware(ShelfPlan& plan, unsigned firm
   auto kept = plan.layers.begin() + 1;
   for (auto it = plan.layers.begin() + 1; it != plan.layers.end(); ++it) {
     if (fits(*it)) {
+      if (kept != it) *kept = std::move(*it);
+      ++kept;
+    } else {
+      dropped.push_back(it->name);
+    }
+  }
+  plan.layers.erase(kept, plan.layers.end());
+  return dropped;
+}
+
+std::vector<std::string> drop_layers_for_console(ShelfPlan& plan, bool pro) {
+  std::vector<std::string> dropped;
+  if (plan.layers.size() < 2) return dropped;
+  const std::string other = pro ? "standard" : "pro";
+  auto kept = plan.layers.begin() + 1;
+  for (auto it = plan.layers.begin() + 1; it != plan.layers.end(); ++it) {
+    if (it->console != other) {
       if (kept != it) *kept = std::move(*it);
       ++kept;
     } else {

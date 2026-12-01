@@ -2,7 +2,9 @@
 
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
+#include <vector>
 
 namespace panplay {
 namespace {
@@ -55,6 +57,64 @@ int check_sandbox(const fs::path& root) {
   return 0;
 }
 
+void touch(const fs::path& path) {
+  fs::create_directories(path.parent_path());
+  std::ofstream(path, std::ios::binary) << "x";
+}
+
+int check_backport_dir(const fs::path& root) {
+  const fs::path backports = root / "backports";
+  if (!find_backport_dir(backports, "PPSA01234").empty()) return fail("没有 backports 目录时应为空");
+  fs::create_directories(backports / "PPSA09999");
+  touch(backports / "PPSA01234.txt");
+  if (!find_backport_dir(backports, "PPSA01234").empty()) return fail("别的游戏、同名文件不该算");
+  fs::create_directories(backports / "PPSA01234-v1.05");
+  fs::create_directories(backports / "PPSA01234 FW4");
+  if (find_backport_dir(backports, "PPSA01234").filename() != "PPSA01234 FW4") return fail("几个时应取名字最小的");
+  fs::create_directories(backports / "PPSA01234");
+  if (find_backport_dir(backports, "PPSA01234").filename() != "PPSA01234") return fail("名字正好是 Title ID 的应优先");
+  return 0;
+}
+
+int check_redirect_plan(const fs::path& root) {
+  const fs::path backport = root / "bp";
+  const fs::path app0 = root / "app0";
+  touch(app0 / "eboot.bin");
+  fs::create_directories(app0 / "sce_module");
+  fs::create_directories(app0 / "sub");
+  touch(backport / "eboot.bin");
+  touch(backport / "fakelib" / "libc.prx");
+  touch(backport / "fakelib2" / "libc.prx");
+  touch(backport / "sce_module" / "libfoo.prx");
+  touch(backport / "newdir" / "a.bin");
+  touch(backport / "sub" / "fakelib" / "x.prx");
+  fs::create_directories(backport / "sub" / "empty");
+
+  std::vector<BackportRedirect> plan;
+  if (auto error = plan_backport_redirects(backport, app0, &plan); !error.empty()) return fail("排重定向出错: " + error);
+  std::string got;
+  for (const auto& r : plan) {
+    got += fs::u8path(r.to).lexically_relative(app0).generic_u8string() + (r.whole_dir ? "/*" : "") + "|";
+    if (fs::u8path(r.from).lexically_relative(backport) != fs::u8path(r.to).lexically_relative(app0)) {
+      return fail("重定向的来源和去处对不上: " + r.from + " -> " + r.to);
+    }
+  }
+  if (got != "eboot.bin|newdir/*|sce_module/libfoo.prx|sub/empty/*|sub/fakelib/*|") {
+    return fail("重定向不对（根上的 fakelib 不算、没有的目录整个放、有的目录往里走）: " + got);
+  }
+
+  touch(app0 / "clash");
+  touch(backport / "clash" / "y.bin");
+  if (plan_backport_redirects(backport, app0, &plan).empty() || !plan.empty()) return fail("游戏里是文件、backport 里是目录时应报错");
+  fs::remove_all(backport / "clash");
+
+  for (std::size_t i = 0; i < kMaxBackportRedirects; ++i) touch(backport / "sce_module" / ("m" + std::to_string(i) + ".prx"));
+  if (plan_backport_redirects(backport, app0, &plan).find("256") == std::string::npos || !plan.empty()) {
+    return fail("超过 256 条时应报错");
+  }
+  return 0;
+}
+
 int check_tracker() {
   LaunchTracker tracker;
   if (tracker.last("PPSA01234")) return fail("还没启动过时不该有记录");
@@ -90,10 +150,21 @@ int check_tracker() {
   report = tracker.last("PPSA01234");
   if (!report || report->fakelib_error.empty() || report->mount_ms != -1) return fail("挂载失败时不该有用时");
 
+  tracker.redirected(90, 12, "");
+  report = tracker.last("PPSA01234");
+  if (!report || report->redirects != 12 || !report->redirect_error.empty()) return fail("重定向条数没记上");
+
   const std::string json = launch_report_json(*report);
-  if (json.find("\"pid\":90") == std::string::npos || json.find("\"fakelib\":\"fakelib2\"") == std::string::npos) {
+  if (json.find("\"pid\":90") == std::string::npos || json.find("\"fakelib\":\"fakelib2\"") == std::string::npos ||
+      json.find("\"redirects\":12") == std::string::npos) {
     return fail("JSON 不对: " + json);
   }
+  tracker.exited(90, 300000);
+  tracker.exec("PPSA01234", 91, 302000);
+  report = tracker.last("PPSA01234");
+  if (!report || report->redirects != -1) return fail("新进程的重定向结果要重新报");
+  tracker.redirected(91, 3, "ioctl: Operation not permitted");
+  if (tracker.last("PPSA01234")->redirects != -1) return fail("重定向失败时不该有条数");
   return 0;
 }
 
@@ -105,6 +176,8 @@ int run_game_launch_self_test() {
   fs::remove_all(root, ec);
   int result = check_pick_fakelib(root);
   if (!result) result = check_sandbox(root);
+  if (!result) result = check_backport_dir(root);
+  if (!result) result = check_redirect_plan(root);
   if (!result) result = check_tracker();
   fs::remove_all(root, ec);
   return result;
