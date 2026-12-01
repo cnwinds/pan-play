@@ -28,7 +28,7 @@
 
 注册过的游戏每次开机要由盘游先挂好才能启动，所以建议把盘游放进自动加载（比如 plk-autoloader 的 `autoload.txt`），桌面上的盘游图标不用重装。盘游会接管 ShadowMountPlus 注册过的游戏，两者不要同时运行：ShadowMountPlus 开着时，盘游不注册也不挂载，交给它处理。
 
-游戏的 backport 带了 `fakelib`（新固件的系统库）时，游戏启动时盘游会把它叠到游戏的系统库目录上，不用另外开 BackPork；BackPork 或 ShadowMountPlus 开着时交给它们。游戏在主机桌面上启动，最近一次启动出了问题时（backport 库没挂上、游戏启动后很快就退出了），盘游的详情页会说一句。
+游戏的 backport 带了 `fakelib`（新固件的系统库）时，游戏启动时盘游会把它叠到游戏的系统库目录上，不用另外开 BackPork；BackPork、ShadowMountPlus 或 Kraken Mount 开着时交给它们。游戏在主机桌面上启动，最近一次启动出了问题时（backport 库没挂上、游戏启动后很快就退出了），盘游的详情页会说一句。
 
 ### 跑在 Windows 电脑上
 
@@ -70,7 +70,7 @@ PS5 上要开着 FTP 服务，建议用 [zftpd](https://github.com/seregonwar/zf
 
 出了新补丁，再加一个子文件夹，打开游戏详情点「安装更新」即可，主游戏不会重下。
 
-同一款游戏有文件夹版、fPKG、ZSTD、exFAT 镜像版几份时，每种格式放一个 `@folder`、`@pkg`、`@zstd`、`@exfat`、`@other` 子文件夹（盘架按格式转存时自动这样放），装的时候在详情页选格式，默认选文件夹版（解压快得多），其次 fPKG、ZSTD，再其次 exFAT；主机上同一款游戏只装一种。fPKG 版只能在主机上的盘游里装（存放位置选本机文件夹）：网盘里的 `.pkg` 边下边交给主机安装，不占存放位置；本体、补丁、DLC 按盘架的编排依次装，backport 文件放进 `/data/homebrew/backports/<Title ID>`（要 ShadowMountPlus 1.7beta2+ 或 Kraken Mount 才生效），只给 PS5 Pro 或普通版的补丁按设置「存放位置 › 这台主机是 PS5 Pro」挑；删除游戏时盘游会从主机上卸载它（见 [ADR 0014](docs/adr/0014-fpkg-install.md)）。文件夹版因为文件名大小写对不上玩不了的，可以换 exFAT 版试试：PS5 上的盘游会把镜像读写挂载、把 backport 写进镜像再注册到桌面，开机时也由盘游先挂好镜像。ShadowMountPlus 开着时盘游不挂镜像，免得两边同时写坏镜像。
+同一款游戏有文件夹版、fPKG、ZSTD、exFAT 镜像版几份时，每种格式放一个 `@folder`、`@pkg`、`@zstd`、`@exfat`、`@other` 子文件夹（盘架按格式转存时自动这样放），装的时候在详情页选格式，默认选文件夹版（解压快得多），其次 fPKG、ZSTD，再其次 exFAT；主机上同一款游戏只装一种。fPKG 版只能在主机上的盘游里装（存放位置选本机文件夹）：网盘里的 `.pkg` 边下边交给主机安装，不占存放位置；本体、补丁、DLC 按盘架的编排依次装，backport 文件放进 `/data/homebrew/backports/<Title ID>`，游戏启动时盘游把散文件重定向进游戏、把 `fakelib` 叠上去，不用另外开 ShadowMountPlus 或 Kraken Mount（它们开着时交给它们，见 [ADR 0015](docs/adr/0015-installed-game-backport.md)），只给 PS5 Pro 或普通版的补丁按设置「存放位置 › 这台主机是 PS5 Pro」挑；删除游戏时盘游会从主机上卸载它（见 [ADR 0014](docs/adr/0014-fpkg-install.md)）。文件夹版因为文件名大小写对不上玩不了的，可以换 exFAT 版试试：PS5 上的盘游会把镜像读写挂载、把 backport 写进镜像再注册到桌面，开机时也由盘游先挂好镜像。ShadowMountPlus 开着时盘游不挂镜像，免得两边同时写坏镜像。
 
 装好的游戏可以标记「能玩」或「有问题」（带一句说明和当时的主机固件版本）。评价按压缩包的内容认，网盘目录改名、删了再转存回来都还在；同一个游戏的不同来源、不同格式各记各的，下次看到标了「有问题」的就不用再装了。评价会存到网盘的 `/盘游/评价` 里，PS5 和电脑上的盘游互相看得到对方的评价；[盘架](https://github.com/cnwinds/pan-shelf) 也读它，分享里的文件和标了「有问题」的那份一样时就不再转存。
 

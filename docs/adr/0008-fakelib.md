@@ -19,15 +19,15 @@
 
 盘游启动时（恢复挂载之后）开一个常驻线程，照 BackPork 监视 `SceSysCore.elf` 的子进程，不注入 ShellCore。
 
-1. 子进程执行时取 Title ID。只管盘游注册的游戏：`/user/app/<ID>/mount.lnk` 在、不是正式版。别的不碰。
+1. 子进程执行时取 Title ID。只管盘游注册的游戏：`/user/app/<ID>/mount.lnk` 在、不是正式版。~~别的不碰。~~ → 2026-12-01 起主机装好的游戏也管，fakelib 取 `backports/<ID>` 的，见 [0015](0015-installed-game-backport.md)。
 2. 按 `mount.lnk` 找到真实游戏目录（镜像版是镜像挂载点里的游戏目录），依次找 `fakelib2`、`fakelib`，取第一个存在的。
 3. `fakelib` 里有 `libkernel.sprx` 时改名为 `libkernel.sprx.panplay-skip`，不叠内核库（同 ShadowMountPlus），也不删用户的文件。
 4. 在 `/mnt/sandbox/` 里找这个 Title ID 有 `app0` 的沙盒，不止一个时取编号最大的（同 BackPork），再找带 `common/lib` 的随机目录，用 unionfs 把 fakelib 叠上去，参数照 ShadowMountPlus（`copymode=transparent`、`notime`、`fnodup`），不接受时退回不带参数（同 BackPork）。同名库用 fakelib 的，其余照用系统的。
 5. 用进程原来的身份挂（BackPork 就是这样），不去抢注册用的特权身份锁，免得碰上正在进行的注册而挂晚了；被拒绝时才在特权身份下重试。
 6. 游戏进程退出就卸掉，卸不掉（忙）时隔半秒重试，30 秒后放弃并记日志。同一个游戏退出后马上以新进程重启时按新的执行事件再挂。
-7. ShadowMountPlus 或 BackPork（按线程名 `backpork.elf`）在运行时盘游不挂，交给它们；详情页说明由谁挂。
+7. ShadowMountPlus 或 BackPork（按线程名 `backpork.elf`）在运行时盘游不挂，交给它们；详情页说明由谁挂。2026-12-01 起 Kraken Mount 在运行时也交给它（0015）。
 
-已知限制：收到执行事件时游戏进程已经开始运行，理论上可能在叠上之前就加载了系统库。BackPork 和旧版 ShadowMountPlus 都这么做、实际能用。日志记下从收到事件到挂完的毫秒数，实机上出现输掉的游戏再考虑先暂停进程、挂完再继续。
+已知限制：收到执行事件时游戏进程已经开始运行，理论上可能在叠上之前就加载了系统库。BackPork 和旧版 ShadowMountPlus 都这么做、实际能用。日志记下从收到事件到挂完的毫秒数，实机上出现输掉的游戏再考虑先暂停进程、挂完再继续。→ 2026-12-01 起照 Kraken Mount 监视 `/mnt/sandbox`，沙盒一出现、系统库目录挂好就叠，赶在游戏进程执行之前；进程执行时还没叠上的才按上面这样叠（0015）。
 
 ### 启动经过
 
@@ -39,7 +39,7 @@
 
 ## 不做
 
-- 注入 ShellCore 在沙盒建好时预先挂载。
+- 注入 ShellCore 在沙盒建好时预先挂载。（2026-12-01 起改用监视沙盒目录预先挂载，仍然不注入，见 0015。）
 - ShadowMountPlus 的全局 fakelib、往沙盒里挂 `/data` 和 U 盘、补系统库（emulators）。
 - 读内核日志分析崩溃原因。
 - 在盘游里启动游戏。试过照 websrv 调 `sceSystemServiceLaunchApp`，要先关掉正在运行的游戏和主机浏览器（浏览器是盖在全屏应用上面的小应用，不关掉游戏起来了还被挡着），代价和风险都不值得；游戏一律在主机桌面上启动。
@@ -47,5 +47,5 @@
 ## 影响
 
 - 盘游退出时游戏还在运行的，叠上的 fakelib 留着，游戏退出后系统清理沙盒时一起没了。
-- 不能和 BackPork、ShadowMountPlus 同时挂同一个游戏；它们在跑时盘游让给它们。
+- 不能和 BackPork、ShadowMountPlus、Kraken Mount 同时挂同一个游戏；它们在跑时盘游让给它们。
 - unionfs 参数、挂载是否需要特权身份，要实机验证。

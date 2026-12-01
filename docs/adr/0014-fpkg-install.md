@@ -43,7 +43,7 @@ fPKG 资源的形式比文件夹版还杂：有的直接分享 `.pkg`（本体�
 
 - **网盘里的 `.pkg`**：读文件头核对，再挂到本机 HTTP 服务（只听 `127.0.0.1`，端口系统挑，地址 `http://127.0.0.1:<端口>/<随机串>.pkg`，支持 `HEAD` 和 `Range`），把地址交给安装接口，安装服务读到哪就从网盘下到哪：4 MB 以内的读直接向网盘要一次，大段用下载会话（[0009](0009-download-session.md)），读完一段的会话留一个给下一段接着用。不落地，不占存放位置的空间；主机内置盘要放得下装好的游戏。
 - **装着 `.pkg` 的压缩包**：原样解压（不找游戏根目录、不拒绝 PKG）到存放位置下的 `.panplay-pkg/<文件夹>`，中断了下次接着解；解完把里面的 `.pkg` 大的先挂到本机服务交给安装接口（也走 HTTP，避开文件名里的 `[ ]` 和 `/data` 路径的问题）。补丁比本体先交上去、系统回「主机上没有这款游戏」的，等这一轮装完再交一次。装完删掉解出来的文件。解压期间存放位置要多放下整组 `.pkg`。
-- **backport**：放进 `/data/homebrew/backports/<Title ID>`（ShadowMountPlus 1.7beta2 起、Kraken Mount 对装好的 PKG 游戏按这个目录做 backport 重定向）。压缩包解到 `.panplay-pkg` 后挪过去，散文件直接下载过去；所有文件共同的外包目录去掉，`fakelib`、`sce_module`、`sce_sys` 这种游戏目录里本来就有的名字不算外包。有一层要放就先清空这个目录、全部重放。
+- **backport**：放进 `/data/homebrew/backports/<Title ID>`（ShadowMountPlus 1.7beta2 起、Kraken Mount 对装好的 PKG 游戏按这个目录做 backport 重定向；2026-12-01 起盘游自己也做，见 [0015](0015-installed-game-backport.md)）。游戏正开着、这个目录正重定向在游戏里时不放，提示先关掉游戏。压缩包解到 `.panplay-pkg` 后挪过去，散文件直接下载过去；所有文件共同的外包目录去掉，`fakelib`、`sce_module`、`sce_sys` 这种游戏目录里本来就有的名字不算外包。有一层要放就先清空这个目录、全部重放。
 - **等装好**：每秒查一次进度。`playable` 算装好；`error` 按错误码给原因（本机服务读网盘出错的算网络问题，等一会儿自动接着装）；交上去两分钟还是 `none` 的，游戏已经在主机上就当装过，否则失败；20 分钟进度和读包都不动算卡住，等一会儿自动重来这一步。安装接口没给内容 ID 时查不了进度，主机读完整个包、安静一分钟就当装好。暂停或取消时停掉本机服务。
 - **进度**：总量是这次要装的各组大小之和。从网盘边下边装、解压时显示「正在安装」和字节进度（速度、剩余时间照常算）；交给主机后显示「在主机上安装 <包名>：读包 N% / 装进系统 N%」，主按钮按主机安装阶段画，文字是冒号后面那段。
 
@@ -61,11 +61,11 @@ fPKG 资源的形式比文件夹版还杂：有的直接分享 `.pkg`（本体�
 - 不安装、直接运行 fPKG（Kraken Mount 那样）：要搬整套 ampr-emu-ng，见调研文档的路线二。
 - 安装前看主机空间够不够：系统装不下时会回「主机存储空间不够」。
 - 解析 PKG 里的包配置（类型、内容 ID、版本）：只看文件头；内容 ID 用安装接口回的。
-- backport 的挂载和重定向：交给 ShadowMountPlus / Kraken Mount，盘游只把文件放好。盘游自己的 fakelib（[0008](0008-fakelib.md)）只管它注册的文件夹版、镜像版游戏。
+- ~~backport 的挂载和重定向：交给 ShadowMountPlus / Kraken Mount，盘游只把文件放好。盘游自己的 fakelib（[0008](0008-fakelib.md)）只管它注册的文件夹版、镜像版游戏。~~ → 2026-12-01 起盘游自己做（NSFS 重定向加 fakelib），ShadowMountPlus、Kraken Mount 开着时交给它们，见 0015。
 
 ## 影响
 
 - 盘游新增 `pc/src/pkg_server.cpp`（本机 HTTP 服务）、`pc/src/pkg_install.cpp`（安装流程），`InstallRequest` 加 `raw`，完成标记读写加 `installed_kind`、`installed_content_ids`、`write_package_marker`。自测：`安装包服务自测`、`fPKG 安装自测`。
 - 交给系统安装时同一款游戏的 PKG 要先占内置盘空间；从压缩包里装的还要在存放位置多占一份解出来的 `.pkg`。
-- 主机上没有运行 ShadowMountPlus 1.7beta2+ 或 Kraken Mount 时，放进 `backports/<ID>` 的文件不生效。
+- ~~主机上没有运行 ShadowMountPlus 1.7beta2+ 或 Kraken Mount 时，放进 `backports/<ID>` 的文件不生效。~~ → 2026-12-01 起盘游自己挂（0015）。
 - 实机待验证：`promote_progress` 的单位、`.pkg` 再交一次时安装接口的返回、Pro 机型补丁、LIH 补丁包和 PS4 包能不能经同一个接口装。
