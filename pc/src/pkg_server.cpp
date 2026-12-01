@@ -248,7 +248,7 @@ bool parse_range(const std::string& header, std::int64_t total, std::int64_t* st
       return total > 0;
     }
     *start = std::stoll(first);
-    *end = second.empty() ? total - 1 : std::min(std::stoll(second), total - 1);
+    *end = second.empty() ? total - 1 : std::min<std::int64_t>(std::stoll(second), total - 1);
   } catch (const std::exception&) {
     return false;
   }
