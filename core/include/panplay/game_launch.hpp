@@ -46,7 +46,7 @@ struct LaunchReport {
   std::int64_t at = 0;            // 看到进程执行的时间
   std::int64_t pid = 0;           // 游戏进程
   std::string fakelib;            // 叠上去的目录名（fakelib、fakelib2），没有 backport 库时为空
-  std::string fakelib_by;         // 谁挂的：panplay、ShadowMountPlus、BackPork
+  std::string fakelib_by;         // 谁挂的：panplay、ShadowMountPlus、Kraken Mount、BackPork
   std::string fakelib_error;      // 盘游挂的时候出的错
   std::int64_t mount_ms = -1;     // 从看到进程执行到叠好用了多久；进程执行前就叠好了为 0
   std::int64_t redirects = -1;    // 已安装游戏的 backport 散文件重定向了几条，不用重定向时为 -1

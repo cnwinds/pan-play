@@ -24,7 +24,7 @@ PS5 上存放方式是本机文件夹时，盘游自己做 ShadowMountPlus 对�
 - **装完自动注册**：安装结果是装好或已装时注册；已注册且挂载还在就不重做。失败原因记下来，详情页显示，可以点「重新注册」。
 - **删除即注销**：先卸掉 `/system_ex/app/<ID>` 的挂载，再删 `mount.lnk`、调 `sceAppInstUtilAppUnInstall`，然后才删游戏文件。先卸挂载是为了防止系统注销时顺着挂载删到游戏文件。卸挂载失败就不删文件，免得留下打不开的图标。
 - **开机恢复挂载**：nullfs 挂载重启就没了。盘游启动服务前，按 `/user/app/*/mount.lnk` 把源目录还在、还没挂上的游戏挂回去。ShadowMountPlus 注册过的游戏也一样恢复，所以从它切过来不用重装。
-- **和 ShadowMountPlus 不同时动手**：按线程名 `shadowmountplus.elf`（或 `shadowmount.elf`）检测到它在运行时，盘游不注册、不挂载、不注销，只在详情页提示先停掉它。两边同时扫 `/data/homebrew` 会抢着挂载同一个游戏。
+- **和 ShadowMountPlus 不同时动手**：按线程名 `shadowmountplus.elf`（或 `shadowmount.elf`）检测到它在运行时，盘游不注册、不挂载、不注销，只在详情页提示先停掉它。两边同时扫 `/data/homebrew` 会抢着挂载同一个游戏。2026-12-01 起 Kraken Mount 在运行时也一样（按线程名 `kraken-mount.elf`，或本机 10101 端口回的版本里带 `kraken_mount_version`，见 [0015](0015-installed-game-backport.md)）。
 - **不碰别人的应用**：内置或扩展存储（`/mnt/ext0`、`/mnt/ext1`）的 `user/app/<ID>/app.pkg` 在、`/system_ex/app/<ID>` 上挂的不是 nullfs，算正式版；`/user/appmeta/<ID>` 在但没有 `mount.lnk`，算别的工具装的。这两种都不注册、不恢复挂载、不注销，删除时只删游戏目录。挂载、卸载只动 nullfs，碰到别的文件系统就停下报错。
 - **注册是否成功以盘游自己的标记为准**：`appmeta` 是盘游在调注册接口前自己复制过去的，不能当证据。注册一开始就写 `/user/app/<ID>/panplay.pending` 和 `mount.lnk`，注册接口成功后才删标记；标记还在就算没注册上，详情页显示失败原因，中途断掉也认得出是盘游的、删除时能清理干净。原来已确认注册好的游戏，重新注册在走到注册接口之前就失败时（比如游戏正在运行），恢复原来的 `mount.lnk`、去掉标记，不降级。ShadowMountPlus 注册的没有这个标记，按 `appmeta` 和 `mount.lnk` 算已注册。
 - **卸载要卸干净才注销**：`/system_ex/app/<ID>` 上的 nullfs 一层层卸，最多 4 层，卸完确认已不是挂载点才调注销接口。游戏正在运行就报错让用户先关游戏，不强卸；只有开机恢复挂载时才强卸。

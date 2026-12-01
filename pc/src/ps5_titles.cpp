@@ -527,8 +527,8 @@ std::string console_source(const std::string& game_dir, bool mount, std::string*
 std::string mounted_source(const std::string& game_dir, std::string* error) {
   if (find_image(game_dir).empty()) return game_dir;
   // 两边同时读写挂同一个镜像会把镜像写坏。
-  if (shadowmount_running()) {
-    *error = "ShadowMountPlus 在运行，镜像版游戏的挂载、注册交给它；想让盘游来管，先停掉它";
+  if (const std::string by = title_mounter(); by != "panplay") {
+    *error = by + " 在运行，镜像版游戏的挂载、注册交给它；想让盘游来管，先停掉它";
     return "";
   }
   std::string source;
@@ -648,7 +648,7 @@ void clear_stray_title(const std::string& id, const std::string& app_db) {
 
 std::vector<std::string> stray_titles(const std::string& app_db) {
   std::vector<std::string> found;
-  if (shadowmount_running()) return found;
+  if (title_mounter() != "panplay") return found;
   std::error_code ec;
   for (fs::directory_iterator it(kSystemExBase, ec), end; !ec && it != end; it.increment(ec)) {
     const std::string id = it->path().filename().u8string();
@@ -820,6 +820,12 @@ bool kraken_running() {
   return running;
 }
 
+std::string title_mounter() {
+  if (shadowmount_running()) return "ShadowMountPlus";
+  if (kraken_running()) return "Kraken Mount";
+  return "panplay";
+}
+
 std::string fakelib_mounter() {
   if (shadowmount_running()) return "ShadowMountPlus";
   if (kraken_running()) return "Kraken Mount";
@@ -861,7 +867,9 @@ ConsoleTitle inspect_console_title(const std::string& install_dir) {
   title.fakelib = panplay::pick_fakelib(fs::u8path(game_dir));
   if (!title.fakelib.empty()) title.fakelib_by = fakelib_mounter();
   if (foreign_title(id)) title.problem = "主机上已经有这个游戏（正式版或别的工具装的），不能再注册这个目录";
-  else if (shadowmount_running()) title.problem = "ShadowMountPlus 在运行，注册交给它；想让盘游来管，先停掉它";
+  else if (const std::string by = title_mounter(); by != "panplay") {
+    title.problem = by + " 在运行，注册交给它；想让盘游来管，先停掉它";
+  }
   return title;
 }
 
@@ -873,7 +881,7 @@ std::string register_console_title(const std::string& install_dir) {
   const std::string id = read_title_id(game_dir, &problem);
   if (id.empty()) return problem;
   if (foreign_title(id)) return "主机上已经有这个游戏（正式版或别的工具装的），不能再注册这个目录";
-  if (shadowmount_running()) return "ShadowMountPlus 在运行，先停掉它再让盘游注册";
+  if (const std::string by = title_mounter(); by != "panplay") return by + " 在运行，先停掉它再让盘游注册";
   const std::string previous = read_link(id);
   std::error_code check_ec;
   // 原来已经确认注册好的（重新注册、换目录）：还没走到注册接口就失败时要恢复原样，不能把它降级成没注册。
@@ -928,8 +936,8 @@ std::string unregister_dir(const std::string& game_dir) {
     panplay::log_info(id + " 在主机上已经是正式版，不动主机那边，只删游戏目录");
     return "";
   }
-  if (shadowmount_running()) {
-    panplay::log_info("ShadowMountPlus 在运行，" + id + " 的注销交给它");
+  if (const std::string by = title_mounter(); by != "panplay") {
+    panplay::log_info(by + " 在运行，" + id + " 的注销交给它");
     return "";
   }
   std::error_code pending_ec;
@@ -983,8 +991,8 @@ std::string unregister_console_title(const std::string& install_dir) {
 }
 
 void restore_console_mounts() {
-  if (shadowmount_running()) {
-    panplay::log_info("ShadowMountPlus 在运行，游戏挂载交给它");
+  if (const std::string by = title_mounter(); by != "panplay") {
+    panplay::log_info(by + " 在运行，游戏挂载交给它");
     return;
   }
   // 以前在主机上删掉、又被系统注册回去的游戏，桌面上留着删不掉的默认图标，启动时清掉。

@@ -3201,7 +3201,7 @@ void handle_client(SOCKET client, bool local_peer) {
       if (auto sink = open_sink(settings, &error)) {
         panplay::log_info(std::string(whole ? "删除游戏 " : "删除没装完的文件 ") + path);
 #if defined(PANPLAY_PS5)
-        // 游戏开着时删文件，游戏会崩；ShadowMountPlus 管着、主机上没挂盘游的挂载时，卸挂载那一步也拦不住，所以先查一次。
+        // 游戏开着时删文件，游戏会崩；ShadowMountPlus、Kraken Mount 管着、主机上没挂盘游的挂载时，卸挂载那一步也拦不住，所以先查一次。
         const std::string game_dir = console_game_dir(settings, path);
         if (whole && panplay::installed_kind(*sink, settings.prefix(), path) == "pkg") {
           // fPKG 装的游戏从主机上卸载（连同补丁、放进 backports 的文件），卸掉了再删完成标记。

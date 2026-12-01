@@ -44,6 +44,7 @@ fPKG 装好后（[0014](0014-fpkg-install.md)），backport 文件放在 `/data/
 ### 让给别的工具
 
 - 散文件：ShadowMountPlus 或 Kraken Mount 在运行时交给它们。
+- 文件夹版、镜像版的注册、挂镜像、开机恢复挂载、注销（[0003](0003-register-games-on-console.md)）：原来只让给 ShadowMountPlus，现在 Kraken Mount 在运行时也让给它。它也扫 `/data/homebrew`、注册它找到的游戏，同时动手会抢同一个游戏。
 - fakelib：ShadowMountPlus、Kraken Mount 或 BackPork 在运行时交给它们。BackPork 不放散文件，这时散文件盘游照放。
 - ShadowMountPlus 按线程名（`shadowmountplus.elf`、`shadowmount.elf`）认。Kraken Mount 按线程名 `kraken-mount.elf`，或者本机 `127.0.0.1:10101` 回 `POST /api/v1/version` 的内容里带 `kraken_mount_version`（它兼容 ShadowMountPlus 的接口），结果记 5 秒。
 
@@ -54,13 +55,13 @@ fPKG 装好后（[0014](0014-fpkg-install.md)），backport 文件放在 `/data/
 ## 不做
 
 - 注入 ShellCore（仍然不做，同 0008）。监视沙盒目录加上每毫秒看一次，Kraken Mount 实际能赶上。
-- 让给 Kraken Mount 以外的地方：注册、挂镜像这些仍然只让给 ShadowMountPlus（Kraken Mount 也要求 ShadowMountPlus 不在运行，同时开盘游和 Kraken Mount 时注册会抢）。
 - 往盘游注册的游戏的 `/app0` 里重定向：它们的游戏目录可以直接写，backport 照 0007、0012 叠进游戏目录。
 - ShadowMountPlus 的全局 fakelib、往沙盒里挂 `/data` 和 U 盘、补系统库（emulators）。
 
 ## 影响
 
-- 主机上只开盘游时，fPKG 装好的游戏的 backport 也生效了；ShadowMountPlus、Kraken Mount 开着时行为不变。
+- 主机上只开盘游时，fPKG 装好的游戏的 backport 也生效了。
+- Kraken Mount 开着时，盘游不再注册、挂载文件夹版和镜像版游戏，详情页提示先停掉它，和 ShadowMountPlus 开着时一样。
 - 不是盘游注册的游戏，`/app0` 里自带 `fakelib` 的，盘游也会叠上（ShadowMountPlus 也这样）。
 - 每次有游戏沙盒出现，盘游最多每毫秒看一次、持续 3 秒，之后每 10 毫秒看一次直到游戏进程执行。
 - 新增 `pc/src/ps5_nsfs.cpp`；`pc/src/ps5_game_watch.cpp` 改成以沙盒为单位；`core/` 的 `game_launch` 多了 `find_backport_dir`、`plan_backport_redirects` 和自检。
