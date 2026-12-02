@@ -130,10 +130,11 @@ RoomResult make_room(panplay::DrivePlugin& drive, const AppSettings& settings, c
     const ShelfGame* game = library.find(panplay::find_title_id(folder.name));
     for (const auto& size : sizes) {
       area += size.bytes;
-      // 只退资源库里有这种格式、能再转回来的；没分格式的旧目录、自己放的、正在装的、要装的这款都不动。
+      // 只退资源库里有这种格式、能再转回来的（没有分享链接的转不回来，自制程序就是）；没分格式的旧目录、自己放的、
+      // 正在装的、要装的这款都不动。
       if (!game || size.format.empty() || dir == target_dir) continue;
       const ShelfVariant* variant = shelf_variant(*game, size.format);
-      if (!variant || variant->alive == 0) continue;
+      if (!variant || variant->surl.empty() || variant->alive == 0) continue;
       if (busy.count(size.path) != 0 || busy.count(dir) != 0 || usage.installing.count(size.path) != 0) continue;
       Candidate candidate{size.path, dir, game->name.empty() ? folder.name : game->name, size.bytes, variant};
       candidate.installed = usage.installed.count(dir) != 0;
@@ -286,6 +287,11 @@ PrepareResult prepare_on_drive(panplay::DrivePlugin& drive, const AppSettings& s
   const ShelfVariant* variant = game && path != game_dir ? shelf_variant(*game, panplay::variant_format(path)) : nullptr;
   if (!variant) {
     out.error = game ? "先选一种格式再装" : "网盘里没有这个游戏，盘架资源库里也没有";
+    out.retryable = false;
+    return out;
+  }
+  if (variant->surl.empty()) {
+    out.error = "这个自制程序在网盘里已经没有了，到盘架里重新添加";
     out.retryable = false;
     return out;
   }

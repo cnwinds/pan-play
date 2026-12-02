@@ -43,6 +43,10 @@ bool is_package_name(const std::string& name);
 std::vector<ArchiveSet> group_archives(const std::vector<DriveEntry>& files, bool packages = false);
 // 游戏目录和下一层子目录里的压缩包；@格式 子目录是别的变体，不算。fPKG 变体（@pkg）连 .pkg 一起收。
 std::vector<DriveEntry> collect_archives(DrivePlugin& drive, const std::string& dir, std::string* error);
+// 一个格式目录里要装的各组：压缩包照 group_archives 分组；一个压缩包也没有、但目录里（或它下面唯一的子目录里）有
+// sce_sys/param.json 时，是原样的程序文件夹（ADR 0016），整个当成一组 format 为 "files" 的 ArchiveSet，
+// parts 是含 sce_sys 那层下的全部文件，name 是相对那层的路径（按这个路径装），按自然顺序排。fPKG 变体不当文件夹。
+std::vector<ArchiveSet> collect_sets(DrivePlugin& drive, const std::string& dir, std::string* error);
 // 游戏目录下的各个变体，按 variant_rank（folder、pkg、zstd、exfat、其他）的顺序。没分格式时为空；分了格式、游戏目录里又直接放着压缩包时，
 // 游戏目录本身也算一个（format 为空），排在最后。
 std::vector<GameVariant> list_variants(DrivePlugin& drive, const std::string& game_dir, std::string* error);
@@ -52,7 +56,7 @@ struct VariantSize {
   std::string path;
   std::int64_t bytes = 0;
 };
-// 游戏目录里压缩包一共多大，只列目录、不读文件。没分格式时只有游戏目录本身一项；分了格式时按 list_variants 的
+// 游戏目录里压缩包（原样程序文件夹是里面全部文件）一共多大，只列目录、不读文件。没分格式时只有游戏目录本身一项；分了格式时按 list_variants 的
 // 顺序每个变体一项。
 std::vector<VariantSize> measure_game(DrivePlugin& drive, const std::string& game_dir, std::string* error);
 std::vector<GameFolder> scan_library(DrivePlugin& drive, const std::string& root, std::string* error);

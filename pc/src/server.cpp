@@ -365,7 +365,7 @@ std::string json_error(const std::string& message) { return "{\"error\":\"" + pa
 std::string archive_problem(const panplay::GameFolder& game) {
   if (game.sets.empty()) return "empty";
   for (const auto& set : game.sets) {
-    if (set.format == "zip" || set.format == "rar" || set.format == "7z" || set.format == "pkg") return "";
+    if (set.format == "zip" || set.format == "rar" || set.format == "7z" || set.format == "pkg" || set.format == "files") return "";
   }
   return "unsupported";
 }
@@ -565,18 +565,22 @@ std::string site_cover_key(const std::string& url) {
 // 盘架资源库里有这款游戏时，商店和资料库都没有的名字、封面、介绍用盘架的（介绍取自资源站帖子）。
 std::string game_meta_fields(const std::string& name, const std::string& title_id, const NameOverrides& overrides,
                              bool detail, std::string* search_text = nullptr, panplay::StoreMeta* meta_out = nullptr) {
-  panplay::CatalogMatch match;
-  if (!title_id.empty()) match = panplay::GameCatalog::instance().lookup(title_id, name);
   const auto library = shelf_library();
   const ShelfGame* shelf = library ? library->find(title_id) : nullptr;
+  // 自制程序不查商店、不对 PlayStation-Titles（按名字匹配会把同名的移植版认成正版游戏，编号是 PPSA 开头也一样），
+  // meta_state 恒为 none，页面不会为它反复刷新。
+  const bool homebrew = shelf != nullptr && shelf->homebrew();
+  panplay::CatalogMatch match;
+  if (!title_id.empty() && !homebrew) match = panplay::GameCatalog::instance().lookup(title_id, name);
   const std::string shelf_name = shelf != nullptr ? shelf->name : "";
-  const std::int64_t concept_id = store_concept_of(match, shelf);
+  const std::int64_t concept_id = homebrew ? 0 : store_concept_of(match, shelf);
 
   panplay::StoreMeta meta;
   std::string meta_state = "none";
   if (concept_id > 0 && store_meta != nullptr) meta_state = panplay::store_meta_state_name(store_meta->lookup(concept_id, &meta));
   if (meta_out != nullptr) *meta_out = meta;
-  const bool site_info = !meta.found && shelf != nullptr && !shelf->info.empty();
+  const bool site_info = !homebrew && !meta.found && shelf != nullptr && !shelf->info.empty();
+  if (homebrew) meta.description = shelf->info.description;
   if (site_info) {
     meta.description = shelf->info.description;
     meta.publisher = shelf->info.publisher;
@@ -610,9 +614,12 @@ std::string game_meta_fields(const std::string& name, const std::string& title_i
   else if (match.found && !match.entry.cover_url.empty()) cover_url = match.entry.cover_url;
   // 帖子封面在外面的图床上，PS5 的浏览器打不开，由盘游下载后再给页面。
   else if (site_info && !shelf->info.cover.empty()) cover_url = "/api/site-cover/" + title_id + "?v=" + site_cover_key(shelf->info.cover);
+  // 自制程序的图标只在网盘里，文件名里已带内容指纹。
+  else if (homebrew && !shelf->info.cover_file.empty()) cover_url = "/api/site-cover/" + title_id + "?v=" + site_cover_key(shelf->info.cover_file);
 
   std::string json = ",\"display_name\":\"" + panplay::json_escape(display_name) + "\",\"name_source\":\"" + name_source +
-                     "\",\"description_source\":\"" + (meta.description.empty() ? "" : site_info ? "site" : "store") +
+                     "\",\"description_source\":\"" +
+                     (meta.description.empty() ? "" : homebrew ? "homebrew" : site_info ? "site" : "store") +
                      "\",\"store_locale\":\"" + panplay::json_escape(meta.found ? meta.locale : "") +
                      "\",\"catalog_name\":\"" + panplay::json_escape(match.found ? match.entry.name : "") +
                      "\",\"cover_url\":\"" + panplay::json_escape(cover_url) + "\",\"meta_state\":\"" + meta_state +
@@ -621,6 +628,7 @@ std::string game_meta_fields(const std::string& name, const std::string& title_i
                      panplay::json_escape(match.entry.publisher_id) + "\",\"platform\":\"" +
                      panplay::json_escape(match.entry.platform) + "\",\"catalog_matched\":" +
                      (match.found ? "true" : "false") + ",\"catalog_match_by\":\"" + panplay::json_escape(match.match_by) + "\"";
+  if (homebrew) json += ",\"kind\":\"homebrew\",\"version\":\"" + panplay::json_escape(shelf->info.version) + "\"";
   return json + store_meta_fields(meta, detail);
 }
 
@@ -692,8 +700,11 @@ std::string site_cover_from_drive(const std::string& file, std::string* why) {
 std::string site_cover_bytes(const std::string& title_id) {
   const auto library = shelf_library();
   const ShelfGame* shelf = library ? library->find(title_id) : nullptr;
-  if (shelf == nullptr || shelf->info.cover.empty()) return "";
-  const std::string url = shelf->info.cover;
+  if (shelf == nullptr) return "";
+  // 自制程序只读网盘里的图标，没有地址可回退；缓存键按文件名算（里面已带内容指纹）。
+  const bool homebrew = shelf->homebrew();
+  const std::string url = homebrew ? shelf->info.cover_file : shelf->info.cover;
+  if (url.empty()) return "";
   const std::string key = site_cover_key(url);
   const auto dir = panplay::app_data_dir() / "site-covers";
   const auto path = dir / (title_id + "-" + key + ".img");
@@ -708,7 +719,7 @@ std::string site_cover_bytes(const std::string& title_id) {
   std::string body;
   std::string why;
   if (!shelf->info.cover_file.empty()) body = site_cover_from_drive(shelf->info.cover_file, &why);
-  if (!looks_like_image(body)) {
+  if (!homebrew && !looks_like_image(body)) {
     panplay::HttpRequest request;
     request.url = url;
     request.timeout_ms = 30000;
@@ -718,7 +729,7 @@ std::string site_cover_bytes(const std::string& title_id) {
            (!response.error.empty() ? response.error : "HTTP " + std::to_string(response.status));
   }
   if (!looks_like_image(body)) {
-    panplay::log_warn("帖子封面 " + title_id + " 取不到（" + why + "），" + url);
+    panplay::log_warn(std::string(homebrew ? "自制程序图标 " : "帖子封面 ") + title_id + " 取不到（" + why + "），" + url);
     std::lock_guard<std::mutex> lock(site_cover_mu);
     site_cover_failed[key] = std::chrono::steady_clock::now();
     return "";
@@ -956,7 +967,7 @@ std::int64_t listed_bytes(const std::string& sizes, const std::string& key, cons
 }
 
 // 一页游戏。filter 是 all/installed/continue（装到一半）/todo（没装过），q 匹配目录名、Title ID、展示名和英文名。
-// cn=1 只留商店标了中文字幕或语音的，multi=1 只留支持两人以上的；sort 是 rating/release/name，不传按目录顺序。
+// cn=1 只留商店标了中文字幕或语音的，multi=1 只留支持两人以上的，homebrew=1 只留盘架里添加的自制程序；sort 是 rating/release/name，不传按目录顺序。
 // total 是符合筛选的总数，all/installed 是整个游戏库的数量。
 std::string games_json(panplay::DrivePlugin& drive, const std::string& query) {
   const bool fresh = query_param(query, "fresh") == "1";
@@ -969,6 +980,7 @@ std::string games_json(panplay::DrivePlugin& drive, const std::string& query) {
   const std::string sort = query_param(query, "sort");
   const bool chinese_only = query_param(query, "cn") == "1";
   const bool multi_only = query_param(query, "multi") == "1";
+  const bool homebrew_only = query_param(query, "homebrew") == "1";
 
   // 在读列表之前取：读的过程中又有变化时，页面拿到的是旧号，会再取一次。
   const long long version = library_version.load();
@@ -1005,6 +1017,8 @@ std::string games_json(panplay::DrivePlugin& drive, const std::string& query) {
         shelf_games[orphan->path] = &game;
         continue;
       }
+      // 网盘里已经没有、主机上也没装的自制程序装不了（没有分享链接可转存），不列。
+      if (game.homebrew()) continue;
       remote_folders.push_back({game.title_id, panplay::join_storage_path(library_path, game.title_id), game.title_id});
       shelf_games[remote_folders.back().path] = &game;
     }
@@ -1018,6 +1032,8 @@ std::string games_json(panplay::DrivePlugin& drive, const std::string& query) {
     const bool on_drive = where == Where::drive;
     const auto found = shelf_games.find(folder.path);
     const ShelfGame* shelf = found == shelf_games.end() ? nullptr : found->second;
+    const ShelfGame* listed_game = library ? library->find(folder.title_id) : nullptr;
+    const bool homebrew = listed_game != nullptr && listed_game->homebrew();
     std::string state = "need-settings";
     if (where == Where::console) state = "installed";
     else if (listing->sink_ready) state = shelf_state(placement, folder.name, folder.title_id, folder.path);
@@ -1042,10 +1058,11 @@ std::string games_json(panplay::DrivePlugin& drive, const std::string& query) {
     }
     if (chinese_only && !(store.found && (store.has_cn_sub() || store.has_cn_voice()))) continue;
     if (multi_only && !(store.found && store.players >= 2)) continue;
+    if (homebrew_only && !homebrew) continue;
     const std::string shown = search_text.substr(0, search_text.find('\n'));
     // 打开过详情、读过压缩包的才知道指纹；没读过的不查，列表不为这个多发请求。
     std::string review_field = where == Where::console ? ",\"on_drive\":false" : "";
-    if (shelf) review_field += ",\"remote\":true";
+    if (shelf && !homebrew) review_field += ",\"remote\":true";
     if (const auto review = find_review(listed_fingerprint(listing->key, folder.path))) {
       review_field += std::string(",\"review_state\":\"") + (review->playable ? "good" : "bad") + "\"";
     } else if (shelf) {
@@ -1334,16 +1351,16 @@ GameDetail read_game_detail(panplay::DrivePlugin& drive, const AppSettings& sett
   }
   if (remote_here || missing) {
     read_remote_detail(settings, path, remote_here, fallback, detail);
-    if (remote_here) detail.layers = remote_layers_json(drive, path, *remote_here);
+    // 没有分享链接的（自制程序）不会转存，列不出压缩包。
+    if (remote_here && !remote_here->surl.empty()) detail.layers = remote_layers_json(drive, path, *remote_here);
     return detail;
   }
-  const auto files = panplay::collect_archives(drive, path, error);
-  if (!error->empty()) return detail;
   panplay::GameFolder game;
   game.name = folder_name_of(path);
   game.path = path;
   game.title_id = panplay::find_title_id(game.name);
-  game.sets = panplay::group_archives(files, panplay::variant_format(path) == "pkg");
+  game.sets = panplay::collect_sets(drive, path, error);
+  if (!error->empty()) return detail;
   // 有编排、对得上时，列出的压缩包组、有没有更新都按编排（ADR 0012）。
   std::vector<panplay::PlanCopy> plan_copies;
   if (const ShelfVariant* planned = library ? library->variant(game.title_id, panplay::variant_format(path)) : nullptr;
@@ -1434,11 +1451,12 @@ std::string game_display_name(const std::string& path) {
   const std::string title_id = panplay::find_title_id(name);
   const NameOverrides overrides = load_name_overrides();
   if (const auto custom = overrides.find(name_key(name, title_id)); custom != overrides.end()) return custom->second;
-  panplay::CatalogMatch match;
-  if (!title_id.empty()) match = panplay::GameCatalog::instance().lookup(title_id, name);
   const auto library = shelf_library();
   const ShelfGame* shelf = library ? library->find(title_id) : nullptr;
-  const std::int64_t concept_id = store_concept_of(match, shelf);
+  const bool homebrew = shelf != nullptr && shelf->homebrew();
+  panplay::CatalogMatch match;
+  if (!title_id.empty() && !homebrew) match = panplay::GameCatalog::instance().lookup(title_id, name);
+  const std::int64_t concept_id = homebrew ? 0 : store_concept_of(match, shelf);
   panplay::StoreMeta meta;
   if (concept_id > 0 && store_meta != nullptr) store_meta->lookup(concept_id, &meta);
   if (meta.found && !meta.name.empty()) return meta.name;
@@ -2644,9 +2662,12 @@ void handle_client(SOCKET client, bool local_peer) {
       library_changed();
     } else {
       const std::string title_id = panplay::find_title_id(name);
-      const panplay::CatalogMatch match = panplay::GameCatalog::instance().lookup(title_id, name);
       const auto library = shelf_library();
-      const std::int64_t concept_id = store_concept_of(match, library ? library->find(title_id) : nullptr);
+      const ShelfGame* shelf = library ? library->find(title_id) : nullptr;
+      const bool homebrew = shelf != nullptr && shelf->homebrew();
+      const panplay::CatalogMatch match =
+          homebrew ? panplay::CatalogMatch{} : panplay::GameCatalog::instance().lookup(title_id, name);
+      const std::int64_t concept_id = homebrew ? 0 : store_concept_of(match, shelf);
       if (concept_id <= 0 || store_meta == nullptr) {
         reply_json(client, 400, json_error("这款游戏没有 conceptId，无法从商店获取"));
         return;

@@ -66,11 +66,13 @@
             <button type="button" class="filter" data-filter="continue" aria-pressed="false">未装完<span class="filter-count num"></span></button>
             <button type="button" class="filter" data-filter="todo" aria-pressed="false">未安装<span class="filter-count num"></span></button>
           </div>
-          <div class="refine" role="group" aria-label="按商店资料筛选和排序">
+          <div class="refine" role="group" aria-label="筛选和排序">
             <button type="button" class="chip-toggle" data-refine="cn" aria-pressed="false"
                     title="只看 PlayStation 商店标了中文字幕或中文语音的游戏">有中文</button>
             <button type="button" class="chip-toggle" data-refine="multi" aria-pressed="false"
                     title="只看支持两人及以上同屏游玩的游戏">多人同屏</button>
+            <button type="button" class="chip-toggle" data-refine="homebrew" aria-pressed="false"
+                    title="只看在盘架里添加的自制程序">自制程序</button>
             <label class="sort">
               <span class="visually-hidden">排序方式</span>
               <select id="sort">

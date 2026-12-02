@@ -178,7 +178,8 @@ bool report_to_shelf(const std::string& path, const std::string& kind, const std
   const std::string game_dir = panplay::game_dir_of(path);
   const std::string title_id = panplay::find_title_id(game_dir.substr(game_dir.find_last_of('/') + 1));
   const ShelfVariant* variant = library ? library->variant(title_id, panplay::variant_format(path)) : nullptr;
-  if (variant == nullptr) return false;
+  // 自制程序没有分享链接，盘架那边没有编排可重新分析。
+  if (variant == nullptr || variant->surl.empty()) return false;
   const int rev = variant->plan ? variant->plan->rev : 0;
   {
     std::lock_guard<std::mutex> lock(mu);
@@ -206,7 +207,7 @@ bool shelf_feedback_pending(const std::string& path) {
   const std::string game_dir = panplay::game_dir_of(path);
   const std::string title_id = panplay::find_title_id(game_dir.substr(game_dir.find_last_of('/') + 1));
   const ShelfVariant* variant = library ? library->variant(title_id, panplay::variant_format(path)) : nullptr;
-  if (variant == nullptr) return false;
+  if (variant == nullptr || variant->surl.empty()) return false;
   std::lock_guard<std::mutex> lock(mu);
   load_locked();
   const int rev = variant->plan ? variant->plan->rev : 0;

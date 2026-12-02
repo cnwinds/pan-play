@@ -553,6 +553,83 @@ int check_packages() {
   return 0;
 }
 
+// 自制程序（ADR 0016）：资源库里 kind 为 homebrew，没有分享链接，只在网盘里；不转存、不退出网盘。
+const char* kHomebrewLibrary = R"({"version":2,"games":[
+ {"title_id":"PPSA00001","name":"目标","variants":[{"format":"exfat","surl":"1s1","pwd":"abcd"}]},
+ {"title_id":"PPSA00020","name":"普通游戏","variants":[{"format":"exfat","surl":"1s20","pwd":"x"}]},
+ {"title_id":"HBRW00001","kind":"homebrew","name":"某个模拟器","info":{"description":"自己做的","version":"1.2.3","cover_file":"/盘游/封面/HBRW00001-ab.img"},
+  "variants":[{"format":"folder","size":0}]},
+ {"title_id":"PPSA93339","kind":"homebrew","name":"用了 PPSA 编号的自制","variants":[{"format":"zstd","size":0}]},
+ {"title_id":"PPSA00030","name":"普通游戏没有链接的格式丢掉","info":{"cover_file":"/盘游/封面/PPSA00030-ab.img"},
+  "variants":[{"format":"exfat","surl":"1s30","pwd":"x"},{"format":"folder"}]},
+ {"title_id":"PPSA00031","name":"普通游戏全没有链接","variants":[{"format":"folder"}]},
+ {"title_id":"HBRW00002","kind":"homebrew","name":"封面不对","info":{"cover_file":"/盘游/../x.img"},"variants":[{"format":"folder"}]},
+ {"title_id":"PPSA00032","kind":"别的种类","name":"不认识的 kind 当普通游戏","variants":[{"format":"exfat","surl":"1s32"}]}]})";
+
+int check_homebrew() {
+  std::string error;
+  const auto library = parse_shelf_library(kHomebrewLibrary, &error);
+  if (!library) return fail("带自制程序的资源库解析失败：" + error);
+  const ShelfGame* app = library->find("HBRW00001");
+  if (app == nullptr || !app->homebrew() || app->kind != "homebrew" || app->variants.size() != 1 ||
+      !app->variants[0].surl.empty() || app->info.version != "1.2.3" || app->info.description != "自己做的") {
+    return fail("自制程序读错了");
+  }
+  // 自制程序没有帖子封面也留着 cover_file，普通游戏不行；路径不在封面目录下的照旧丢掉。
+  if (app->info.cover_file != "/盘游/封面/HBRW00001-ab.img" || !app->info.cover.empty()) return fail("自制程序没有 cover 时应该留着 cover_file");
+  if (!library->find("PPSA00030")->info.cover_file.empty()) return fail("普通游戏没有 cover 时不该留着 cover_file");
+  if (!library->find("HBRW00002")->info.cover_file.empty()) return fail("自制程序的封面路径带 .. 应该丢掉");
+  // 没有分享链接的格式只有自制程序留着。
+  const ShelfGame* plain = library->find("PPSA00030");
+  if (plain == nullptr || plain->homebrew() || plain->variants.size() != 1 || plain->variants[0].format != "exfat") {
+    return fail("普通游戏没有链接的格式应该丢掉");
+  }
+  if (library->find("PPSA00031") != nullptr) return fail("普通游戏所有格式都没有链接应该整个跳过");
+  const ShelfGame* numbered = library->find("PPSA93339");
+  if (numbered == nullptr || !numbered->homebrew()) return fail("PPSA 编号的自制程序要按 kind 认");
+  const ShelfGame* unknown_kind = library->find("PPSA00032");
+  if (unknown_kind == nullptr || unknown_kind->homebrew()) return fail("不认识的 kind 应该当普通游戏");
+  if (library->find("PPSA00001")->kind != "game") return fail("普通游戏的 kind 应该是 game");
+
+  // 腾空间永远不退没有分享链接的格式：自制程序装在主机上也排不进候选，只退普通游戏。
+  const auto saved = shelf_library();
+  use_shelf_library(library);
+  const std::string key = "shelf-homebrew-test";
+  panplay::CancelToken cancel;
+  {
+    FakeDrive drive;
+    drive.add_file("/lib/HBRW00001/@folder/a.rar", 40 * kGb);
+    drive.add_file("/lib/PPSA93339/@zstd/a.rar", 40 * kGb);
+    if (tidy_drive(drive, test_settings(50), key, "", {}) != 0 || !drive.has("/lib/HBRW00001/@folder") ||
+        !drive.has("/lib/PPSA93339/@zstd")) {
+      use_shelf_library(saved);
+      return fail("游戏区超了上限也不能退自制程序");
+    }
+  }
+  {
+    FakeDrive drive;
+    drive.add_file("/lib/HBRW00001/@folder/a.rar", 40 * kGb);
+    drive.add_file("/lib/PPSA00020/@exfat/a.rar", 30 * kGb);
+    drive.add_file("/盘游/在用/other.json", 0, "{\"installed\":[\"/lib/HBRW00001\"]}");
+    drive.shares["1s20"].files = {{"/a.rar", 1}};
+    if (tidy_drive(drive, test_settings(50), key, "", {}) != 1 || drive.has("/lib/PPSA00020") || !drive.has("/lib/HBRW00001/@folder")) {
+      use_shelf_library(saved);
+      return fail("装在主机上的自制程序不该排在普通游戏前面被退");
+    }
+  }
+  // 网盘里已经没有的自制程序：不转存，报不能重试的错。
+  {
+    FakeDrive drive;
+    const PrepareResult result = prepare_on_drive(drive, test_settings(150), key, "/lib/HBRW00001/@folder", {}, cancel,
+                                                  [](const std::string&) {});
+    use_shelf_library(saved);
+    if (result.error != "这个自制程序在网盘里已经没有了，到盘架里重新添加" || result.retryable || result.transferred || drive.transfers != 0) {
+      return fail("网盘里没有的自制程序应该报不能重试的错：" + result.error);
+    }
+  }
+  return 0;
+}
+
 }  // namespace
 
 int run_shelf_self_test() {
@@ -563,6 +640,7 @@ int run_shelf_self_test() {
   if (const int firmware = check_firmware_layers()) return firmware;
   if (const int remote = check_remote_layers()) return remote;
   if (const int packages = check_packages()) return packages;
+  if (const int homebrew = check_homebrew()) return homebrew;
   use_shelf_library(parse_shelf_library(kLibrary, nullptr));
   int result = check_transfer_and_room();
   if (result == 0) result = check_fit_first();

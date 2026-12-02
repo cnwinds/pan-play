@@ -625,6 +625,201 @@ std::string install_folder_name(const std::string& source_dir) { return install_
 
 namespace {
 
+void set_failure(InstallResult& result, const std::string& message) {
+  result.status = message == kInterrupted ? "interrupted" : "error";
+  result.message = message == kInterrupted ? "已中断，再次执行安装会继续" : message;
+  result.retryable = !is_install_package_error(message) && !is_unsupported_7z_error(message);
+  result.auto_resume = result.retryable && message != kInterrupted && !is_dictionary_refusal(message) &&
+                       !is_out_of_memory_error(message) && !is_disk_full_error(message) &&
+                       message.find("未登录") == std::string::npos;
+}
+
+// 原样程序文件夹（ADR 0016）：set.parts 的每个文件经同一个下载会话下到暂存区，路径是 part.name（相对含 sce_sys 的那层），
+// 按大小核对；全部下完后和压缩包一样挪进存放位置、写完成标记。
+InstallResult install_folder_files(DrivePlugin& drive, InstallSink& sink, const InstallRequest& request, const ArchiveSet& set,
+                                   const std::string& folder, const std::string& title_id, const std::string& variant) {
+  InstallResult result;
+  const auto fail = [&](const std::string& message) {
+    set_failure(result, message);
+    return result;
+  };
+  const auto report = [&](const std::string& message) {
+    if (!request.on_progress) return;
+    InstallResult snapshot;
+    snapshot.message = message;
+    snapshot.files_done = result.files_done;
+    snapshot.files_total = result.files_total;
+    snapshot.bytes_done = result.bytes_done;
+    snapshot.bytes_total = result.bytes_total;
+    snapshot.files_checked = result.files_checked;
+    snapshot.files_to_check = result.files_to_check;
+    request.on_progress(snapshot);
+  };
+  report("正在读取压缩包…");
+
+  std::vector<Member> members;
+  std::set<std::string> names;
+  for (const auto& part : set.parts) {
+    Member member;
+    bool directory = false;
+    if (!safe_archive_name(part.name, &member.name, &directory) || directory) return fail("文件夹里有路径不安全的文件：" + part.name);
+    if (!names.insert(member.name).second) return fail("文件夹里有重名的文件：" + member.name);
+    member.staged = member.name;
+    member.uncomp_size = static_cast<std::uint64_t>(part.size);
+    members.push_back(std::move(member));
+    result.bytes_total += part.size;
+  }
+  result.files_total = static_cast<int>(members.size());
+  const std::string signature = source_signature({set});
+
+  const std::string staging_root = join_storage_path(request.dest_prefix, ".panplay-staging/" + folder);
+  const std::string final_root = join_storage_path(request.dest_prefix, folder);
+  const std::string marker_path = join_storage_path(final_root, ".panplay-done.json");
+  const std::string journal_path = join_storage_path(staging_root, ".panplay-journal.jsonl");
+  const std::string source_path = join_storage_path(staging_root, ".panplay-source");
+
+  std::vector<std::uint8_t> existing;
+  std::string error = sink.read_file(marker_path, &existing, 256u << 20);
+  if (error.empty()) {
+    std::string parse_error;
+    const Json old = Json::parse(std::string(existing.begin(), existing.end()), &parse_error);
+    const auto old_variant = parse_error.empty() ? marker_variant(old) : std::nullopt;
+    if (old_variant && *old_variant != variant) {
+      result.retryable = false;
+      result.status = "error";
+      result.message = "这款游戏已经装了" + variant_label(*old_variant) + "，要换成" + variant_label(variant) + "得先删除已装的";
+      return result;
+    }
+    const Json* entries = old.get("entries");
+    if (parse_error.empty() && entries != nullptr && old.str("source") == signature && old.str("plugin") == drive.id()) {
+      sink.remove_file(journal_path);
+      sink.remove_tree(staging_root);
+      sink.remove_dir(parent_path(staging_root));
+      result.status = "already";
+      result.message = "已安装 " + folder;
+      result.files_total = static_cast<int>(entries->array.size());
+      result.files_done = result.files_total;
+      result.bytes_done = result.bytes_total;
+      return result;
+    }
+  } else if (error != "missing") {
+    return fail(error);
+  }
+
+  // 暂存区里留着的是另一份内容（换了新版本再装）时不能续：同名同大小的文件内容可能已经变了。
+  std::vector<std::uint8_t> staged_source;
+  const bool same_source = sink.read_file(source_path, &staged_source, 1u << 20).empty() &&
+                           std::string(staged_source.begin(), staged_source.end()) == signature;
+  if (!same_source) {
+    sink.remove_tree(staging_root);
+    if (auto stamp_error = sink.ensure_dir(staging_root); !stamp_error.empty()) return fail(stamp_error);
+    if (auto stamp_error = sink.store(source_path, reinterpret_cast<const std::uint8_t*>(signature.data()), signature.size());
+        !stamp_error.empty()) {
+      return fail(stamp_error);
+    }
+  }
+  std::vector<FinishedFile> done = load_journal(sink, journal_path);
+  error.clear();
+  if (sink.file_size(journal_path, &error) >= 0) {
+    if (auto write_error = write_journal(sink, journal_path, done); !write_error.empty()) return fail(write_error);
+  }
+  std::map<std::string, FinishedFile> finished;
+  for (const auto& file : done) finished[file.name] = file;
+  result.files_to_check = static_cast<int>(finished.size());
+
+  const auto interrupted = [&]() {
+    result.status = "interrupted";
+    result.message = "已中断，已完成 " + std::to_string(result.files_done) + " 个文件，再次执行安装会继续";
+    return result;
+  };
+  const auto cancelled = [&]() { return request.cancel != nullptr && request.cancel->cancelled(); };
+
+  // 上次已经下完、暂存区里大小也对得上的文件不重下。
+  std::vector<std::size_t> todo;
+  for (std::size_t i = 0; i < members.size(); ++i) {
+    Member& member = members[i];
+    const auto found = finished.find(member.name);
+    if (found != finished.end() && found->second.size == static_cast<std::int64_t>(member.uncomp_size)) {
+      error.clear();
+      const std::int64_t staged = sink.file_size(join_storage_path(staging_root, member.staged), &error);
+      if (!error.empty()) return fail(error);
+      if (staged == found->second.size) {
+        member.crc = found->second.crc;
+        ++result.files_done;
+        ++result.files_checked;
+        result.bytes_done += staged;
+        report("正在核对");
+        if (cancelled()) return interrupted();
+        continue;
+      }
+    }
+    todo.push_back(i);
+  }
+
+  std::int64_t written = 0;
+  JournalWriter journal(sink, journal_path);
+  std::vector<DownloadExtent> extents;
+  for (const std::size_t i : todo) {
+    const DriveEntry& part = set.parts[i];
+    if (part.size > 0) extents.push_back(DownloadExtent{part.file_id, 0, part.size, part.size});
+  }
+  std::unique_ptr<DownloadSession> session;
+  if (!extents.empty()) session = std::make_unique<DownloadSession>(drive, std::move(extents), request.cancel, request.download);
+  std::vector<std::uint8_t> buffer(1u << 20);
+  for (const std::size_t i : todo) {
+    const DriveEntry& part = set.parts[i];
+    Member& member = members[i];
+    if (cancelled()) return interrupted();
+    report("正在安装");
+    OutputFile out(sink, join_storage_path(staging_root, member.staged), part.size, request.stop_after_output_bytes, &written);
+    const std::int64_t base = result.bytes_done;
+    for (std::int64_t got = 0; got < part.size;) {
+      std::string read_error;
+      std::size_t n = 0;
+      {
+        PhaseScope waiting(InstallPhase::download);
+        n = session->read(buffer.data(), static_cast<std::size_t>(std::min<std::int64_t>(buffer.size(), part.size - got)),
+                          &read_error);
+      }
+      if (n == 0) {
+        if (cancelled() || read_error == kInterrupted) return interrupted();
+        return fail("从网盘下载 " + part.name + " 失败：" + (read_error.empty() ? "数据提前结束" : read_error));
+      }
+      InstallClock::note_read(n);
+      if (auto write_error = out.write(buffer.data(), n); !write_error.empty()) {
+        return write_error == kInterrupted ? interrupted() : fail(write_error);
+      }
+      got += static_cast<std::int64_t>(n);
+      result.bytes_done = base + got;
+      report("正在安装");
+    }
+    if (auto finish_error = out.finish(); !finish_error.empty()) return fail(finish_error);
+    if (out.size() != part.size) return fail("下载的 " + part.name + " 大小不对");
+    member.crc = out.crc();
+    if (auto journal_error = journal.add(FinishedFile{member.staged, part.size, member.crc}); !journal_error.empty()) {
+      return fail(journal_error);
+    }
+    ++result.files_done;
+  }
+  session.reset();
+  // 收尾会删掉日志，所以先把攒着的写完，免得析构时又把日志写回暂存区。
+  if (auto flush_error = journal.flush(); !flush_error.empty()) return fail(flush_error);
+
+  result.bytes_done = result.bytes_total;
+  report("正在收尾");
+  const std::string marker = marker_json(title_id, drive.id(), signature, variant, {{archive_set_id(set), true}}, members);
+  error = finish_install(sink, staging_root, final_root, members, marker, marker_path);
+  if (!error.empty()) return fail(error);
+  if (!existing.empty()) remove_stale(sink, final_root, existing, members);
+  std::vector<std::string> staged;
+  for (const auto& member : members) staged.push_back(member.staged);
+  clean_staging(sink, staging_root, journal_path, staged, {});
+  result.status = "installed";
+  result.files_done = result.files_total;
+  result.message = "已安装 " + folder + "，" + std::to_string(result.files_done) + " 个文件";
+  return result;
+}
+
 InstallResult install_layers(DrivePlugin& drive, InstallSink& sink, const InstallRequest& request) {
   InstallResult result;
   const std::string folder = install_folder(request.source_dir);
@@ -649,12 +844,7 @@ InstallResult install_layers(DrivePlugin& drive, InstallSink& sink, const Instal
     request.on_progress(snapshot);
   };
   const auto fail = [&](const std::string& message) {
-    result.status = message == kInterrupted ? "interrupted" : "error";
-    result.message = message == kInterrupted ? "已中断，再次执行安装会继续" : message;
-    result.retryable = !is_install_package_error(message) && !is_unsupported_7z_error(message);
-    result.auto_resume = result.retryable && message != kInterrupted && !is_dictionary_refusal(message) &&
-                         !is_out_of_memory_error(message) && !is_disk_full_error(message) &&
-                         message.find("未登录") == std::string::npos;
+    set_failure(result, message);
     return result;
   };
   const auto interrupted = [&]() {
@@ -671,9 +861,8 @@ InstallResult install_layers(DrivePlugin& drive, InstallSink& sink, const Instal
   if (planned) {
     sets = request.plan->layers;
   } else {
-    const auto files = collect_archives(drive, request.source_dir, &error);
+    sets = collect_sets(drive, request.source_dir, &error);
     if (!error.empty()) return fail(error);
-    sets = group_archives(files);
   }
   std::vector<ArchiveSet> zips;
   std::vector<ArchiveSet> rars;
@@ -682,6 +871,11 @@ InstallResult install_layers(DrivePlugin& drive, InstallSink& sink, const Instal
     if (set.format == "zip") zips.push_back(set);
     else if (set.format == "rar") rars.push_back(set);
     else if (set.format == "7z") sevens.push_back(set);
+  }
+  if (!planned && zips.empty() && rars.empty() && sevens.empty()) {
+    for (const auto& set : sets) {
+      if (set.format == "files") return install_folder_files(drive, sink, request, set, folder, title_id, variant);
+    }
   }
   if (zips.empty() && rars.empty() && sevens.empty()) return fail("这个目录里没有压缩包");
   if (planned && zips.size() + rars.size() + sevens.size() != sets.size()) return fail("编排里有认不出格式的压缩包");

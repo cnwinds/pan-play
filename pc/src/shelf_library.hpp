@@ -56,6 +56,7 @@ struct ShelfPlan {
 struct ShelfVariant {
   // folder、pkg、zstd、exfat、unknown，网盘里分别放在 @folder、@pkg、@zstd、@exfat、@other。
   std::string format;
+  // 自制程序的格式没有分享链接（surl、pwd 为空），盘游不会转存它，也不会把它移出网盘。
   std::string surl;
   std::string pwd;
   std::string version;
@@ -80,12 +81,17 @@ struct ShelfGameInfo {
   std::string release_date;
   // 盘架传到网盘的那份封面（/盘游/封面/…）。主机常常连不上外面的图床，先读这份；盘架还没传时为空。
   std::string cover_file;
+  // 自制程序 param.json 里的版本。
+  std::string version;
 
   bool empty() const { return cover.empty() && description.empty() && publisher.empty() && release_date.empty(); }
 };
 
 struct ShelfGame {
   std::string title_id;
+  // game（商业游戏，资料来自商店）或 homebrew（自制程序，ADR 0016）：自制程序由盘架从网盘目录添加，不查商店、
+  // 不对 PlayStation-Titles，格式没有分享链接，盘游不转存、不移出网盘。
+  std::string kind = "game";
   std::int64_t concept_id = 0;
   // 这款的商店页是空的、盘架借了同名游戏那页的资料时，那页的 conceptId；查商店用它。没借时为 0。
   std::int64_t store_concept_id = 0;
@@ -93,6 +99,8 @@ struct ShelfGame {
   std::int64_t added_at = 0;
   ShelfGameInfo info;
   std::vector<ShelfVariant> variants;
+
+  bool homebrew() const { return kind == "homebrew"; }
 };
 
 struct ShelfLibrary {

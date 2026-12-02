@@ -1768,6 +1768,237 @@ int variant_test() {
   return 0;
 }
 
+// 原样程序文件夹（ADR 0016）的网盘目录。version 2 是新版：eboot.bin 变大、a.bin 同名同大小但内容变了、old.txt 没了、多了 new.bin。
+void add_homebrew_folder(FakeDrive& drive, const std::string& dir, int version) {
+  drive.add(dir + "/sce_sys/param.json", pattern(120, 1));
+  drive.add(dir + "/sce_sys/icon0.png", pattern(3000, 2));
+  drive.add(dir + "/eboot.bin", pattern(version == 1 ? 70000 : 71000, 3));
+  drive.add(dir + "/data/a.bin", pattern(5000, version == 1 ? 4 : 40));
+  drive.add(dir + "/data/empty.txt", {});
+  if (version == 1) drive.add(dir + "/old.txt", pattern(10, 6));
+  else drive.add(dir + "/data/new.bin", pattern(2000, 7));
+}
+
+std::vector<ArchiveSet> homebrew_sets(FakeDrive& drive, const std::string& dir) {
+  std::string error;
+  const auto sets = collect_sets(drive, dir, &error);
+  return error.empty() ? sets : std::vector<ArchiveSet>{};
+}
+
+// 在一种存放位置上装原样文件夹：换了新版后不能续用旧暂存、中断后续装不重下已完成的文件、完成标记和有没有更新。
+int homebrew_install_on(InstallSink& raw, const std::string& label) {
+  const std::string dir = "/apps/panplay/HBRW00001/@folder";
+  const std::string prefix = "/data/homebrew";
+  FakeDrive v1;
+  add_homebrew_folder(v1, dir, 1);
+  FakeDrive v2;
+  add_homebrew_folder(v2, dir, 2);
+  CountingSink sink(raw);
+  std::string error;
+
+  InstallRequest request;
+  request.source_dir = dir;
+  request.dest_prefix = prefix;
+  request.stop_after_output_bytes = 6000;
+  const InstallResult stopped = install_game(v1, sink, request);
+  if (stopped.status != "interrupted" || stopped.files_done != 2) {
+    return fail(label + "：原样文件夹中断后状态不对: " + stopped.status + " " + stopped.message);
+  }
+  std::vector<std::uint8_t> journal;
+  error = sink.read_file(prefix + "/.panplay-staging/HBRW00001/.panplay-journal.jsonl", &journal, 1 << 20);
+  const std::string journal_text(journal.begin(), journal.end());
+  if (!error.empty() || journal_text.find("data/a.bin") == std::string::npos ||
+      journal_text.find("eboot.bin") != std::string::npos) {
+    return fail(label + "：原样文件夹的进度记录没有只留下已下完的文件");
+  }
+
+  // 中断后网盘里换成了新版本：同名同大小的 a.bin 内容变了，旧暂存不能续用。
+  sink.reset();
+  request.stop_after_output_bytes = -1;
+  const InstallResult swapped = install_game(v2, sink, request);
+  if (swapped.status != "installed" || swapped.files_done != 6) return fail(label + "：换了新版后没有装完: " + swapped.message);
+  if (sink.writes_ending("/data/a.bin") != 1) return fail(label + "：换了新版后 a.bin 没有重新下载");
+  std::vector<std::uint8_t> got;
+  error = sink.read_file(prefix + "/HBRW00001/data/a.bin", &got, 1 << 20);
+  if (!error.empty() || got != pattern(5000, 40)) return fail(label + "：换了新版后 a.bin 用了旧暂存");
+  if (!uninstall_game(sink, prefix, dir).empty()) return fail(label + "：删除装好的原样文件夹失败");
+
+  // 中断后续装：已下完、大小对得上的不重下。
+  request.stop_after_output_bytes = 6000;
+  if (install_game(v1, sink, request).status != "interrupted") return fail(label + "：第二次中断没有停下");
+  sink.reset();
+  v1.forget_streams();
+  request.stop_after_output_bytes = -1;
+  bool reported_check = false;
+  request.on_progress = [&](const InstallResult& snapshot) {
+    if (snapshot.message == "正在核对" && snapshot.files_checked == 2 && snapshot.files_to_check == 2) reported_check = true;
+  };
+  const InstallResult resumed = install_game(v1, sink, request);
+  request.on_progress = nullptr;
+  if (resumed.status != "installed" || resumed.files_done != 6 || resumed.files_total != 6) {
+    return fail(label + "：续装后没有装完: " + resumed.status + " " + resumed.message);
+  }
+  if (!reported_check) return fail(label + "：续装时没有报告正在核对已下完的文件");
+  if (sink.writes_ending("/data/a.bin") != 0 || sink.writes_ending("/data/empty.txt") != 0) return fail(label + "：已下完的文件被重下了");
+  if (sink.writes_ending("/eboot.bin") != 1) return fail(label + "：没下完的文件没有重下一次");
+  if (v1.streamed_from().count(dir + "/data/a.bin") != 0) return fail(label + "：续装又去网盘读了已下完的文件");
+  const auto expect = [&](const std::string& rel, const std::vector<std::uint8_t>& want) {
+    std::vector<std::uint8_t> data;
+    const std::string read_error = sink.read_file(prefix + "/HBRW00001/" + rel, &data, 1 << 20);
+    return read_error.empty() && data == want;
+  };
+  if (!expect("sce_sys/param.json", pattern(120, 1)) || !expect("sce_sys/icon0.png", pattern(3000, 2)) ||
+      !expect("eboot.bin", pattern(70000, 3)) || !expect("data/a.bin", pattern(5000, 4)) || !expect("data/empty.txt", {}) ||
+      !expect("old.txt", pattern(10, 6))) {
+    return fail(label + "：装好的文件和网盘里的不一样");
+  }
+  error.clear();
+  const auto left = sink.list_children(prefix, &error);
+  if (!error.empty() || left.size() != 1 || left.front() != "HBRW00001") return fail(label + "：装好后暂存区没清掉");
+
+  // 完成标记：格式、装的是哪组、和网盘一致；再装直接算已安装。
+  const auto sets1 = homebrew_sets(v1, dir);
+  if (sets1.size() != 1 || sets1.front().format != "files") return fail(label + "：认不出原样文件夹");
+  if (installed_variant(sink, prefix, dir) != std::optional<std::string>("folder")) return fail(label + "：完成标记没记格式");
+  const auto layers = installed_sets(sink, prefix, dir);
+  if (layers.size() != 1 || layers.front() != archive_set_id(sets1.front())) return fail(label + "：完成标记没记下装的这一组");
+  if (!install_current(sink, prefix, dir, sets1) || install_outdated(sink, prefix, dir, sets1)) {
+    return fail(label + "：装好的原样文件夹没认成和网盘一致");
+  }
+  if (install_game(v1, sink, request).status != "already") return fail(label + "：装好后再装没有显示已安装");
+
+  // 网盘里换成新版：有更新，再装换成新版、旧版有新版没有的文件删掉。
+  const auto sets2 = homebrew_sets(v2, dir);
+  if (!install_outdated(sink, prefix, dir, sets2)) return fail(label + "：网盘里换了新版没有显示有更新");
+  if (content_fingerprint(sets1.front()) == content_fingerprint(sets2.front())) return fail(label + "：新旧版的内容指纹一样");
+  sink.reset();
+  const InstallResult updated = install_game(v2, sink, request);
+  if (updated.status != "installed") return fail(label + "：更新没有装上: " + updated.message);
+  if (sink.writes_ending("/data/a.bin") != 1) return fail(label + "：更新时同名同大小的 a.bin 没有重下");
+  error.clear();
+  if (sink.file_size(prefix + "/HBRW00001/old.txt", &error) >= 0) return fail(label + "：新版没有的文件没删掉");
+  if (!expect("data/a.bin", pattern(5000, 40)) || !expect("data/new.bin", pattern(2000, 7)) || !expect("eboot.bin", pattern(71000, 3))) {
+    return fail(label + "：更新后的文件不对");
+  }
+  if (install_outdated(sink, prefix, dir, sets2) || !install_current(sink, prefix, dir, sets2)) return fail(label + "：更新后还显示有更新");
+  return 0;
+}
+
+int homebrew_test() {
+  // find_title_id：PPSA / CUSA 照旧在任意位置找；整个名字是 4 个字母加 5 位数字时也认，别的前缀不在任意位置找。
+  const std::pair<const char*, const char*> titles[] = {
+      {"PPSA93339", "PPSA93339"}, {"hbrw00001", "HBRW00001"}, {"Game PPSA00001", "PPSA00001"}, {"x_cusa01234_y", "CUSA01234"},
+      {"My HBRW00001", ""},       {"HBRW0001", ""},           {"HBRW000012", ""},             {"HB1W00001", ""},
+      {"HBRW00A01", ""},          {"", ""},                   {"自制程序", ""},
+  };
+  for (const auto& [name, want] : titles) {
+    if (find_title_id(name) != want) return fail(std::string("find_title_id(\"") + name + "\") 应该是 \"" + want + "\"，实际是 \"" + find_title_id(name) + "\"");
+  }
+  if (install_folder_name("/apps/panplay/hbrw00001/@folder") != "HBRW00001") return fail("自制程序装到了别的文件夹");
+
+  const std::string dir = "/apps/panplay/HBRW00001/@folder";
+  FakeDrive drive;
+  add_homebrew_folder(drive, dir, 1);
+  std::string error;
+  const auto sets = collect_sets(drive, dir, &error);
+  if (!error.empty() || sets.size() != 1 || sets[0].format != "files" || sets[0].parts.size() != 6) {
+    return fail("没认出原样程序文件夹: " + error);
+  }
+  const std::vector<std::string> names{"data/a.bin", "data/empty.txt", "eboot.bin", "old.txt", "sce_sys/icon0.png", "sce_sys/param.json"};
+  for (std::size_t i = 0; i < names.size(); ++i) {
+    if (sets[0].parts[i].name != names[i] || sets[0].parts[i].path != dir + "/" + names[i]) return fail("原样文件夹里的文件名或路径不对: " + sets[0].parts[i].name);
+  }
+  const auto sizes = measure_game(drive, "/apps/panplay/HBRW00001", &error);
+  if (!error.empty() || sizes.size() != 1 || sizes[0].format != "folder" || sizes[0].bytes != 70000 + 120 + 3000 + 5000 + 10) {
+    return fail("原样文件夹的容量要算全部文件: " + error);
+  }
+
+  // 外面包着一层目录：装的时候去掉外层，目录外散放的文件不装。
+  FakeDrive wrapped;
+  wrapped.add("/apps/panplay/HBRW00002/@folder/Longshot Oberon/sce_sys/param.json", pattern(120, 1));
+  wrapped.add("/apps/panplay/HBRW00002/@folder/Longshot Oberon/eboot.bin", pattern(900, 3));
+  wrapped.add("/apps/panplay/HBRW00002/@folder/readme.txt", pattern(10, 9));
+  const auto wrapped_sets = collect_sets(wrapped, "/apps/panplay/HBRW00002/@folder", &error);
+  if (!error.empty() || wrapped_sets.size() != 1 || wrapped_sets[0].parts.size() != 2 ||
+      wrapped_sets[0].parts[0].name != "eboot.bin" || wrapped_sets[0].parts[1].name != "sce_sys/param.json") {
+    return fail("没认出外面包着一层目录的程序文件夹: " + error);
+  }
+  {
+    MemorySink sink;
+    InstallRequest request;
+    request.source_dir = "/apps/panplay/HBRW00002/@folder";
+    const InstallResult result = install_game(wrapped, sink, request);
+    if (result.status != "installed" || result.files_done != 2) return fail("外面包着一层目录的程序文件夹没装上: " + result.message);
+    if (sink.files["/data/homebrew/HBRW00002/eboot.bin"].bytes != pattern(900, 3) ||
+        sink.files.count("/data/homebrew/HBRW00002/sce_sys/param.json") != 1) {
+      return fail("外层目录没有去掉");
+    }
+    for (const auto& [path, file] : sink.files) {
+      (void)file;
+      if (path.find("Longshot") != std::string::npos || path.find("readme.txt") != std::string::npos) return fail("多装了外层目录或目录外的文件: " + path);
+    }
+  }
+
+  // 有压缩包时照旧解压，旁边散放的 param.json、icon0.png 不装。
+  FakeDrive zipped;
+  zipped.add("/apps/panplay/PPSA93339/@folder/param.json", pattern(50, 1));
+  zipped.add("/apps/panplay/PPSA93339/@folder/icon0.png", pattern(60, 2));
+  zipped.add("/apps/panplay/PPSA93339/@folder/PPSA93339.zip",
+             make_zip({{"sce_sys/param.json", pattern(120, 1), false}, {"eboot.bin", pattern(900, 3), true}}, {}).front());
+  const auto zipped_sets = collect_sets(zipped, "/apps/panplay/PPSA93339/@folder", &error);
+  if (!error.empty() || zipped_sets.size() != 1 || zipped_sets[0].format != "zip") return fail("有压缩包时不该当原样文件夹");
+  {
+    MemorySink sink;
+    InstallRequest request;
+    request.source_dir = "/apps/panplay/PPSA93339/@folder";
+    const InstallResult result = install_game(zipped, sink, request);
+    if (result.status != "installed" || result.files_done != 2) return fail("压缩包装法的自制程序没装上: " + result.message);
+    if (sink.files.count("/data/homebrew/PPSA93339/param.json") != 0 || sink.files.count("/data/homebrew/PPSA93339/icon0.png") != 0) {
+      return fail("压缩包旁边散放的 param.json、icon0.png 被装进去了");
+    }
+  }
+
+  // 没有 sce_sys/param.json 的目录不算：多个子目录、没有 param.json、fPKG 变体。
+  FakeDrive other;
+  other.add("/apps/panplay/Two PPSA00005/@folder/a/sce_sys/param.json", pattern(10, 1));
+  other.add("/apps/panplay/Two PPSA00005/@folder/b/x.bin", pattern(10, 2));
+  other.add("/apps/panplay/NoParam PPSA00006/@folder/sce_sys/icon0.png", pattern(10, 3));
+  other.add("/apps/panplay/Pkg PPSA00007/@pkg/sce_sys/param.json", pattern(10, 4));
+  for (const char* path : {"/apps/panplay/Two PPSA00005/@folder", "/apps/panplay/NoParam PPSA00006/@folder", "/apps/panplay/Pkg PPSA00007/@pkg"}) {
+    if (!collect_sets(other, path, &error).empty() || !error.empty()) return fail(std::string("不该当原样文件夹: ") + path);
+  }
+  {
+    MemorySink sink;
+    InstallRequest request;
+    request.source_dir = "/apps/panplay/NoParam PPSA00006/@folder";
+    const InstallResult result = install_game(other, sink, request);
+    if (result.status != "error" || result.message != "这个目录里没有压缩包") return fail("没有 param.json 的目录装得上: " + result.message);
+  }
+
+  const auto root = std::filesystem::temp_directory_path() / "panplay-homebrew-test";
+  std::error_code ec;
+  std::filesystem::remove_all(root, ec);
+  {
+    auto local = make_local_sink((root / "local").u8string());
+    if (const int code = homebrew_install_on(*local, "本机文件夹"); code != 0) return code;
+  }
+  {
+    const auto ftp_root = root / "ftp";
+    DummyFtp server(ftp_root, 0);
+    if (!server.start(&error)) return fail(error);
+    FtpEndpoint endpoint;
+    endpoint.port = server.port();
+    auto ftp = make_ftp_sink(endpoint, &error);
+    if (!ftp) return fail(error);
+    const int code = homebrew_install_on(*ftp, "FTP");
+    ftp.reset();
+    server.stop();
+    if (code != 0) return code;
+  }
+  std::filesystem::remove_all(root, ec);
+  return 0;
+}
+
 int sparse_write_test() {
   // 镜像里大段全零的 4 MB 块跳过不写，文件结尾是空洞时要把文件补到原来的大小。
   constexpr std::size_t kBlock = 4u << 20;
@@ -2661,6 +2892,7 @@ int run_install_pipeline_self_test() {
   if (const int code = write_behind_test()) return code;
   if (const int code = disk_full_test()) return code;
   if (const int code = variant_test()) return code;
+  if (const int code = homebrew_test()) return code;
   if (const int code = sparse_write_test()) return code;
   if (const int code = cancel_install_test()) return code;
   if (const int code = large_file_test()) return code;

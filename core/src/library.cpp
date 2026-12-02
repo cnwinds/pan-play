@@ -126,6 +126,14 @@ std::string find_title_id(const std::string& name) {
     }
     if (digits) return upper.substr(i, 9);
   }
+  // 自制程序的编号不限前缀，只认整个名字，免得文件名里碰巧像编号的字符串被认错。
+  const auto in_range = [&](std::size_t from, std::size_t to, char low, char high) {
+    for (std::size_t i = from; i < to; ++i) {
+      if (upper[i] < low || upper[i] > high) return false;
+    }
+    return true;
+  };
+  if (upper.size() == 9 && in_range(0, 4, 'A', 'Z') && in_range(4, 9, '0', '9')) return upper;
   return "";
 }
 
@@ -298,12 +306,97 @@ std::vector<GameVariant> variants_in(const std::string& game_dir, const std::vec
   return variants;
 }
 
+std::string entry_path(const std::string& dir, const DriveEntry& entry) {
+  return entry.path.empty() ? join_storage_path(dir, entry.name) : entry.path;
+}
+
+// entries 是 dir 下一层，里面有 sce_sys/param.json 就是程序文件夹的根。
+bool has_param_json(DrivePlugin& drive, const std::string& dir, const std::vector<DriveEntry>& entries, std::string* error) {
+  for (const auto& entry : entries) {
+    if (!entry.is_dir || lower_copy(entry.name) != "sce_sys") continue;
+    const auto inner = drive.list(entry_path(dir, entry), error);
+    if (!error->empty()) return false;
+    for (const auto& file : inner) {
+      if (!file.is_dir && lower_copy(file.name) == "param.json") return true;
+    }
+  }
+  return false;
+}
+
+constexpr int kMaxFolderDepth = 32;
+
+void walk_folder(DrivePlugin& drive, const std::string& dir, const std::string& rel, const std::vector<DriveEntry>& entries,
+                 int depth, std::vector<DriveEntry>* files, std::string* error) {
+  for (const auto& entry : entries) {
+    const std::string path = entry_path(dir, entry);
+    const std::string name = rel.empty() ? entry.name : rel + "/" + entry.name;
+    if (!entry.is_dir) {
+      DriveEntry file = entry;
+      file.path = path;
+      file.name = name;
+      files->push_back(std::move(file));
+      continue;
+    }
+    if (depth >= kMaxFolderDepth) {
+      *error = "文件夹套得太深：" + path;
+      return;
+    }
+    const auto inner = drive.list(path, error);
+    if (!error->empty()) return;
+    walk_folder(drive, path, name, inner, depth + 1, files, error);
+    if (!error->empty()) return;
+  }
+}
+
+// dir 里没有压缩包时，看它是不是原样的程序文件夹：dir 自己或它下面唯一的子目录里有 sce_sys/param.json。
+// 是就返回含 sce_sys 那层下的全部文件，name 是相对那层的路径（装的时候照这个路径放）；不是返回空。
+std::vector<DriveEntry> folder_files(DrivePlugin& drive, const std::string& dir, std::string* error) {
+  std::string local;
+  if (error == nullptr) error = &local;
+  const auto entries = drive.list(dir, error);
+  if (!error->empty()) return {};
+  std::string root = dir;
+  std::vector<DriveEntry> root_entries = entries;
+  if (!has_param_json(drive, dir, entries, error)) {
+    if (!error->empty()) return {};
+    const DriveEntry* only = nullptr;
+    int dirs = 0;
+    for (const auto& entry : entries) {
+      if (!entry.is_dir || is_variant_dir(entry.name)) continue;
+      only = &entry;
+      ++dirs;
+    }
+    if (dirs != 1) return {};
+    root = entry_path(dir, *only);
+    root_entries = drive.list(root, error);
+    if (!error->empty() || !has_param_json(drive, root, root_entries, error)) return {};
+  }
+  std::vector<DriveEntry> files;
+  walk_folder(drive, root, "", root_entries, 0, &files, error);
+  if (!error->empty()) return {};
+  std::sort(files.begin(), files.end(), [](const DriveEntry& left, const DriveEntry& right) {
+    return natural_compare(left.name, right.name) < 0;
+  });
+  return files;
+}
+
 }  // namespace
 
 std::vector<DriveEntry> collect_archives(DrivePlugin& drive, const std::string& dir, std::string* error) {
   const auto entries = drive.list(dir, error);
   if (error && !error->empty()) return {};
   return archives_in(drive, dir, entries, error);
+}
+
+std::vector<ArchiveSet> collect_sets(DrivePlugin& drive, const std::string& dir, std::string* error) {
+  const bool packages = variant_format(dir) == "pkg";
+  auto sets = group_archives(collect_archives(drive, dir, error), packages);
+  if (error && !error->empty()) return {};
+  if (!sets.empty() || packages) return sets;
+  auto files = folder_files(drive, dir, error);
+  if (error && !error->empty()) return {};
+  if (!files.empty()) sets.push_back(ArchiveSet{"files", std::move(files)});
+  return sets;
 }
 
 std::vector<GameVariant> list_variants(DrivePlugin& drive, const std::string& game_dir, std::string* error) {
@@ -319,9 +412,13 @@ std::vector<VariantSize> measure_game(DrivePlugin& drive, const std::string& gam
   if (variants.empty()) variants.push_back({"", game_dir});
   std::vector<VariantSize> sizes;
   for (const auto& variant : variants) {
-    const auto files = variant.path == game_dir ? archives_in(drive, game_dir, entries, error)
-                                                : collect_archives(drive, variant.path, error);
+    auto files = variant.path == game_dir ? archives_in(drive, game_dir, entries, error)
+                                          : collect_archives(drive, variant.path, error);
     if (error && !error->empty()) return {};
+    if (files.empty() && variant.format != "pkg") {
+      files = folder_files(drive, variant.path, error);
+      if (error && !error->empty()) return {};
+    }
     VariantSize size{variant.format, variant.path};
     for (const auto& file : files) size.bytes += file.size;
     sizes.push_back(std::move(size));

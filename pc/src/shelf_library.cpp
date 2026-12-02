@@ -222,6 +222,7 @@ std::shared_ptr<ShelfLibrary> parse_shelf_library(const std::string& text, std::
   for (const auto& item : games->array) {
     ShelfGame game;
     game.title_id = item.str("title_id");
+    if (item.str("kind") == "homebrew") game.kind = "homebrew";
     game.concept_id = static_cast<std::int64_t>(item.num("concept_id"));
     game.store_concept_id = static_cast<std::int64_t>(item.num("store_concept_id"));
     game.name = item.str("name");
@@ -230,7 +231,9 @@ std::shared_ptr<ShelfLibrary> parse_shelf_library(const std::string& text, std::
       game.info = {info->str("cover"), info->str("description"), info->str("publisher"), info->str("release_date")};
       if (game.info.cover.rfind("https://", 0) != 0 && game.info.cover.rfind("http://", 0) != 0) game.info.cover.clear();
       game.info.cover_file = info->str("cover_file");
-      if (game.info.cover.empty() || game.info.cover_file.rfind(kLibraryDir + "/封面/", 0) != 0 ||
+      game.info.version = info->str("version");
+      // 自制程序的图标只在网盘里，没有帖子封面的原地址。
+      if ((game.info.cover.empty() && !game.homebrew()) || game.info.cover_file.rfind(kLibraryDir + "/封面/", 0) != 0 ||
           game.info.cover_file.find("..") != std::string::npos) {
         game.info.cover_file.clear();
       }
@@ -254,7 +257,7 @@ std::shared_ptr<ShelfLibrary> parse_shelf_library(const std::string& text, std::
           variant.review_note = review->str("note");
         }
         variant.plan = parse_plan(entry.get("plan"));
-        if (variant.format.empty() || variant.surl.empty()) continue;
+        if (variant.format.empty() || (variant.surl.empty() && !game.homebrew())) continue;
         game.variants.push_back(std::move(variant));
       }
     }

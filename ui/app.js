@@ -51,8 +51,9 @@ const classificationText = { GAME_BUNDLE: "捆绑包", PREMIUM_EDITION: "高级�
 
 let games = [];
 let filter = "all";
-// 按商店资料筛选：cn 只看有中文的，multi 只看多人同屏的；sortBy 为空时按游戏库目录顺序。
-const refine = { cn: false, multi: false };
+// 筛选：cn 只看有中文的，multi 只看多人同屏的（都按商店资料），homebrew 只看盘架里添加的自制程序；
+// sortBy 为空时按游戏库目录顺序。
+const refine = { cn: false, multi: false, homebrew: false };
 let sortBy = "";
 let query = "";
 let searchTimer = 0;
@@ -156,6 +157,7 @@ function displayName(game) {
 }
 
 function platformText(game) {
+  if (game.kind === "homebrew") return "自制";
   if (game.platform) return game.platform.toUpperCase();
   const id = (game.title_id || "").toUpperCase();
   if (id.startsWith("PPSA")) return "PS5";
@@ -303,6 +305,7 @@ function renderCounts() {
   shelfEmpty.hidden = loaded > 0;
   if (!counts.all) shelfEmpty.textContent = "游戏库目录里还没有游戏文件夹。";
   else if (query) shelfEmpty.textContent = `没有找到“${search.value.trim()}”。`;
+  else if (refine.homebrew && !refine.cn && !refine.multi) shelfEmpty.textContent = "没有符合筛选的自制程序。在盘架里添加后会出现在这里。";
   else if (refine.cn || refine.multi) shelfEmpty.textContent = "没有符合筛选的游戏。商店资料还在补全时，稍后会多一些。";
   else if (filter === "installed") shelfEmpty.textContent = "还没有装到主机上的游戏。";
   else if (filter === "continue") shelfEmpty.textContent = "没有装到一半的游戏。";
@@ -337,6 +340,7 @@ async function fetchShelf({ reset = false, fresh = false, keep = false } = {}) {
   if (query) params.set("q", query);
   if (refine.cn) params.set("cn", "1");
   if (refine.multi) params.set("multi", "1");
+  if (refine.homebrew) params.set("homebrew", "1");
   if (sortBy) params.set("sort", sortBy);
   if (fresh) params.set("fresh", "1");
   try {
@@ -1078,6 +1082,7 @@ function langLabels(codes) {
 // 详情里的商店规格，没有的项不显示。
 function storeSpecs(game) {
   const rows = [["发行商", game.publisher], ["类型", game.genres], ["发售日期", game.release_date]];
+  if (game.kind === "homebrew") rows.unshift(["版本", game.version], ["编号", game.title_id]);
   if (game.store_platforms?.length) rows.push(["平台", game.store_platforms.join(" / ")]);
   if (game.edition) {
     const kind = game.classification && game.classification !== "FULL_GAME"
@@ -1123,7 +1128,7 @@ function nameSourceText(game) {
   if (game.name_source === "user") return "手动修改";
   if (game.name_source === "store") return storeLocaleText[game.store_locale] || "商店";
   if (game.name_source === "catalog") return "PlayStation-Titles 英文名";
-  if (game.name_source === "shelf") return "盘架资源库";
+  if (game.name_source === "shelf") return game.kind === "homebrew" ? "自制程序" : "盘架资源库";
   return "网盘目录名";
 }
 
@@ -1830,9 +1835,11 @@ function openDetail(game, opener) {
     const installedNow = ["installed", "update"].includes(game.state);
     reviewItem.hidden = !game.fingerprint || busy || (!game.review && !installedNow);
     reviewItem.textContent = game.review ? "修改评价" : "评价这个版本";
-    unshelve.hidden = !game.path || busy || game.state === "continue" || game.on_drive === false || game.remote;
-    // 资源库里有这种格式才通知得了盘架；已经通知过、盘架还没重新分析时不再点。
-    reshelf.hidden = game.shelf_plan === undefined || busy;
+    // 自制程序在网盘里只有这一份，要删到盘架里删。
+    unshelve.hidden = !game.path || busy || game.state === "continue" || game.on_drive === false || game.remote ||
+      game.kind === "homebrew";
+    // 资源库里有这种格式才通知得了盘架；已经通知过、盘架还没重新分析时不再点。自制程序没有编排。
+    reshelf.hidden = game.shelf_plan === undefined || busy || game.kind === "homebrew";
     reshelf.disabled = Boolean(game.shelf_feedback);
     reshelf.textContent = game.shelf_feedback ? "已通知盘架，等它重新分析" : "让盘架重新分析";
     paintReview(installedNow, busy || unshelved);
