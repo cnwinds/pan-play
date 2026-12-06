@@ -52,9 +52,9 @@ const classificationText = { GAME_BUNDLE: "捆绑包", PREMIUM_EDITION: "高级�
 let games = [];
 let filter = "all";
 // 筛选：cn 只看有中文的，multi 只看多人同屏的（都按商店资料），homebrew 只看盘架里添加的自制程序；
-// sortBy 为空时按游戏库目录顺序。
+// sortBy 为空时按网盘目录顺序；浏览器刷新时会恢复下拉框上次的选择，所以从下拉框取初值。
 const refine = { cn: false, multi: false, homebrew: false };
-let sortBy = "";
+let sortBy = sortSelect.value;
 let query = "";
 let searchTimer = 0;
 // 游戏库按页从服务器取：loaded 是已经取到的位置，total 是符合当前筛选的总数，counts 是整个游戏库的数量。
