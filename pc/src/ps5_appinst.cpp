@@ -8,6 +8,7 @@
 #include <ps5/kernel.h>
 
 #include <atomic>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -26,7 +27,8 @@ constexpr int kAppRestored = static_cast<int>(0x80990002u);
 // 安装包安装的结果（SCE_APP_INSTALLER_ERROR_*）。
 constexpr int kAddcontAlreadyInstalled = static_cast<int>(0x80A20022u);
 
-// sceAppInstUtilInstallByPackage 的三个参数，照 etaHEN「PS5 Package Installation」说明。
+// sceAppInstUtilInstallByPackage 的三个参数和安装进度，大小照 ShadowMountPlus 的 sm_pkg_native.h。
+// 系统会读 icon_url 后面的 reserved，不是 0 就当补丁包拒收（0x80b2116f），所以要清零。
 struct PackageMetaInfo {
   const char* uri;
   const char* ex_uri;
@@ -34,6 +36,7 @@ struct PackageMetaInfo {
   const char* content_id;
   const char* content_name;
   const char* icon_url;
+  std::uint64_t reserved[8];
 };
 struct PackageInfo {
   char content_id[0x30];
@@ -44,7 +47,7 @@ struct PlayGoInfo {
   char languages[30][8];
   char playgo_scenario_ids[64][3];
   char content_ids[64][0x30];
-  unsigned char unknown[6480];
+  unsigned char reserved[6488];
 };
 struct InstallErrorInfo {
   std::int32_t error_code;
@@ -55,15 +58,24 @@ struct InstallErrorInfo {
 struct InstallStatus {
   char status[16];
   char src_type[8];
-  std::uint32_t remain_time;
+  float remain_seconds;
   std::uint64_t downloaded_size;
   std::uint64_t initial_chunk_size;
   std::uint64_t total_size;
   std::uint32_t promote_progress;
+  unsigned char reserved[100];
   InstallErrorInfo error_info;
+  char patch_version[12];
   std::int32_t local_copy_percent;
   bool is_copy_only;
 };
+static_assert(sizeof(PackageMetaInfo) == 0x70);
+static_assert(sizeof(PackageInfo) == 0x38);
+static_assert(sizeof(PlayGoInfo) == 0x2708);
+static_assert(sizeof(InstallStatus) == 0x2c8);
+static_assert(offsetof(InstallStatus, downloaded_size) == 0x20);
+static_assert(offsetof(InstallStatus, error_info) == 0xa0);
+static_assert(offsetof(InstallStatus, local_copy_percent) == 0x2c0);
 
 struct AppInstUtil {
   int (*install_all)(void*) = nullptr;
@@ -269,7 +281,7 @@ std::string install_package(const std::string& file, const std::string& name, st
   // 安装服务在沙盒里只看得到 /user/data，给 /data/... 会报 invalid content_uri（0x80b2150f）。
   // 要裸路径：加 file:// 在固件 11 以下会报 0x80b21106。
   const std::string uri = file.rfind("/data/", 0) == 0 ? "/user" + file : file;
-  PackageMetaInfo meta{uri.c_str(), "", "", "", name.c_str(), ""};
+  PackageMetaInfo meta{uri.c_str(), "", "", "", name.c_str(), "", {}};
   PackageInfo info{};
   auto playgo = std::make_unique<PlayGoInfo>();
   std::memset(playgo.get(), 0, sizeof(PlayGoInfo));
@@ -283,7 +295,7 @@ std::string install_package(const std::string& file, const std::string& name, st
 std::string package_install_progress(const std::string& content_id, PackageProgress* progress) {
   if (!util_ready) return "安装库还没加载";
   if (util.install_status == nullptr) return "这个固件上找不到 sceAppInstUtilGetInstallStatus";
-  // 结构比说明里写的大时别让系统写出界。
+  // 别的固件写得比 InstallStatus 多时也不出界。
   alignas(8) unsigned char buffer[4096] = {};
   auto* installed = reinterpret_cast<InstallStatus*>(buffer);
   const int code = util.install_status(content_id.c_str(), installed);
@@ -293,7 +305,7 @@ std::string package_install_progress(const std::string& content_id, PackageProgr
   progress->downloaded = installed->downloaded_size;
   progress->total = installed->total_size;
   progress->promote = installed->promote_progress;
-  progress->remain_seconds = installed->remain_time;
+  progress->remain_seconds = installed->remain_seconds > 0 ? static_cast<std::uint32_t>(installed->remain_seconds) : 0;
   return "";
 }
 
