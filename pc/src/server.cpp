@@ -1630,11 +1630,6 @@ void install_console_side_packages(const std::string& path) {
 void announce_installed(const std::string& path, bool registered) {
   const std::string game_dir = console_game_dir(load_settings(), path);
   if (game_dir.empty()) return;
-  if (installed_as_package(path)) {
-    const std::string title_id = panplay::find_title_id(folder_name_of(path));
-    notify_game_installed(title_id, true, game_display_name(path), "/user/appmeta/" + title_id + "/icon0.png");
-    return;
-  }
   const ConsoleTitle title = inspect_console_title(game_dir);
   const std::string icon = registered && !title.title_id.empty() ? "/user/appmeta/" + title.title_id + "/icon0.png"
                                                                   : game_dir + "/sce_sys/icon0.png";
@@ -2108,10 +2103,9 @@ void queue_worker() {
     if (result.status == "installed" || result.status == "already") {
       forget_install_progress(path);
 #if defined(PANPLAY_PS5)
-      // fPKG 是主机自己装好、自己放上桌面的，不用注册，激活包照样装。
+      // fPKG 是主机自己装好、自己放上桌面、自己弹装好通知的，不用注册也不再通知，激活包照样装。
       if (installed_as_package(path)) {
         install_console_side_packages(path);
-        if (result.status == "installed") announce_installed(path, true);
       } else {
         const bool registered = register_after_install(path, result.status == "installed");
         if (registered) install_console_side_packages(path);
