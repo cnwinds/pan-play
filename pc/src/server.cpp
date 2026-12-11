@@ -967,7 +967,8 @@ std::int64_t listed_bytes(const std::string& sizes, const std::string& key, cons
 }
 
 // 一页游戏。filter 是 all/installed/continue（装到一半）/todo（没装过），q 匹配目录名、Title ID、展示名和英文名。
-// cn=1 只留商店标了中文字幕或语音的，multi=1 只留支持两人以上的，homebrew=1 只留盘架里添加的自制程序；sort 是 rating/release/name，不传按目录顺序。
+// cn=1 只留商店标了中文字幕或语音的，multi=1 只留支持两人以上的，homebrew=1 只留盘架里添加的自制程序；
+// sort 是 newest（和盘架一样按收录时间从新到旧）/rating/release/name，不传按目录顺序。
 // total 是符合筛选的总数，all/installed 是整个游戏库的数量。
 std::string games_json(panplay::DrivePlugin& drive, const std::string& query) {
   const bool fresh = query_param(query, "fresh") == "1";
@@ -995,6 +996,7 @@ std::string games_json(panplay::DrivePlugin& drive, const std::string& query) {
     std::string json;
     std::string name;
     panplay::StoreMeta meta;
+    std::int64_t added_at = 0;
   };
   std::vector<Row> rows;
   std::size_t installed = 0;
@@ -1081,11 +1083,13 @@ std::string games_json(panplay::DrivePlugin& drive, const std::string& query) {
               })->size;
     }
     rows.push_back({folder_json(folder.name, folder.path, folder.title_id, bytes, state, meta + review_field),
-                    shown.empty() ? folder.name : shown, std::move(store)});
+                    shown.empty() ? folder.name : shown, std::move(store), listed_game ? listed_game->added_at : 0});
   }
 
-  // 没评分、没发售日的排在最后；同分时保持游戏库目录的顺序。
-  if (sort == "rating") {
+  // 没评分、没发售日、盘架资源库里没有的排在最后；同分时保持游戏库目录的顺序。
+  if (sort == "newest") {
+    std::stable_sort(rows.begin(), rows.end(), [](const Row& left, const Row& right) { return left.added_at > right.added_at; });
+  } else if (sort == "rating") {
     std::stable_sort(rows.begin(), rows.end(), [](const Row& left, const Row& right) {
       const bool l = left.meta.rating_count > 0;
       const bool r = right.meta.rating_count > 0;
