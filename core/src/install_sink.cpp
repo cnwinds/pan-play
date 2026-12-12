@@ -287,6 +287,9 @@ class LocalSink : public InstallSink {
     const auto status = std::filesystem::symlink_status(path, ec);
     if (status.type() == std::filesystem::file_type::not_found) return "";
     if (ec) return "读不了 " + shown() + "：" + ec.message();
+    // 游戏进程自己建的目录/文件（cache、bug-reports 等）权限常很紧，盘游和游戏不是同一用户；
+    // 先放开再列、再删，否则会 Permission denied（2026-12-12 删 PPSA93339 时踩过）。
+    open_up(path);
     if (std::filesystem::is_directory(status)) {
       std::vector<std::filesystem::path> children;
       for (std::filesystem::directory_iterator it(path, ec), end; !ec && it != end; it.increment(ec)) {
