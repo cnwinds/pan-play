@@ -416,6 +416,8 @@ void Unpack::UnpWriteBuf()
   if (WriteBorder==UnpPtr || 
       WrPtr!=UnpPtr && WrapDown(WrPtr-UnpPtr)<WrapDown(WriteBorder-UnpPtr))
     WriteBorder=WrPtr;
+
+  PanplayDiscardAhead(); // panplay
 }
 
 

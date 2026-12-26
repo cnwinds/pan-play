@@ -90,6 +90,8 @@ class InstallClock {
   double game_ms_ = 0;
   std::vector<std::string> games_;
   std::uint64_t largest_dictionary_ = 0;
+  // 开始时已经丢掉过多少字典旧内容，总账里只算这次安装的。
+  std::uint64_t start_discarded_ = 0;
   std::function<double()> write_behind_;
   std::atomic<std::uint64_t> dictionary_{0};
   std::atomic<int> slow_{0};

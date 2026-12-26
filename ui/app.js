@@ -613,7 +613,7 @@ function roughDuration(seconds) {
 const slowText = {
   download: "主要在等下载",
   decode: "主要在解压",
-  memory: "主要在解压：内存放不下整个字典，在等换页",
+  memory: "慢在解压，不是网速：内存放不下整个字典，在等换页",
   write: "主要在写盘",
 };
 
@@ -1244,7 +1244,7 @@ function jobDetail(task) {
   return [...new Set(parts.filter(Boolean))].join(" · ");
 }
 
-// 详情页主按钮上画的安装进度（ADR 0013）。fraction 是填到几成，phase 决定填充的纹理，text 只有百分比和速度；
+// 详情页主按钮上画的安装进度（ADR 0013）。fraction 是填到几成，phase 决定填充的纹理，text 只有百分比和速度（等内存换页时加「解压慢」）；
 // copy 阶段的 slow（慢在哪）和 dictionary（字典多大）画成底边细条的颜色和长度。没有进度可画时为 null。
 function jobLook(game, task, label) {
   const percent = (fraction) => Math.floor(fraction * 100) + "%";
@@ -1267,8 +1267,10 @@ function jobLook(game, task, label) {
     }
     if (message === "正在安装" && taskStarted(task)) {
       const pace = taskPace(task);
+      // 等内存换页时速度能掉到几分之一，看着像网速掉了，所以说一句慢在解压。
+      const paging = pace && task.slow === "memory" ? " · 解压慢" : "";
       return {
-        phase: "copy", fraction, text: percent(fraction) + (pace ? ` · ${pace.speed}` : ""), detail,
+        phase: "copy", fraction, text: percent(fraction) + (pace ? ` · ${pace.speed}` : "") + paging, detail,
         slow: task.slow || "", dictionary: task.dictionary || 0,
       };
     }

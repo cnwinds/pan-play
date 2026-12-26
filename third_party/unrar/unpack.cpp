@@ -3,6 +3,9 @@
 #ifdef RARDLL
 // panplay: core/src/big_memory.cpp. Returns true when the window contents were discarded.
 extern "C" bool panplay_window_reuse(void* window, size_t used);
+// panplay: extra bytes to add to a dictionary of this size, 0 if not needed.
+extern "C" size_t panplay_window_slack(unsigned long long window);
+extern "C" void panplay_window_discard(void* window, size_t offset, size_t bytes);
 #endif
 
 #include "coder.cpp"
@@ -39,6 +42,7 @@ Unpack::Unpack(ComprDataIO *DataIO)
   MaxWinSize=0;
   MaxWinMask=0;
   DirtyWinSize=0;
+  WinSlack=0;
 
   // Perform initialization, which should be done only once for all files.
   // It prevents crash if first unpacked file has the wrong "true" Solid flag,
@@ -123,6 +127,18 @@ void Unpack::Init(uint64 WinSize,bool Solid)
   if (WinSize>0x80000000 && sizeof(size_t)<=4)
     throw std::bad_alloc();
 
+  // panplay: large windows get some extra space, see PanplayDiscardAhead().
+  // Only RAR 5.0+ dictionaries are large enough for that and RAR 5.0+ code
+  // does not need the power of two window size. If the current window has
+  // no room for extra space, it means that we failed to allocate it before.
+  size_t Slack=0;
+#ifdef RARDLL
+  if (sizeof(size_t)>4 && !Fragmented)
+    Slack=panplay_window_slack(WinSize);
+  if (Window!=nullptr && WinSize<=AllocWinSize && WinSize+Slack>AllocWinSize)
+    Slack=0;
+#endif
+
   // Solid block shall use the same window size for all files.
   // But if Window isn't initialized when Solid is set, it means that
   // first file in solid block doesn't have the solid flag. We initialize
@@ -132,13 +148,14 @@ void Unpack::Init(uint64 WinSize,bool Solid)
   // previously unpacked files and their extraction order.
   if (!Solid || Window==nullptr)
   {
-    MaxWinSize=(size_t)WinSize;
+    WinSlack=Slack;
+    MaxWinSize=(size_t)WinSize+Slack;
     MaxWinMask=MaxWinSize-1;
   }
 
   // Use the already allocated window when processing non-solid files
   // with reducing dictionary sizes.
-  if (WinSize<=AllocWinSize)
+  if (WinSize+Slack<=AllocWinSize)
     return;
 
   // Archiving code guarantees that window size does not grow in the same
@@ -154,10 +171,25 @@ void Unpack::Init(uint64 WinSize,bool Solid)
   try
   {
     if (!Fragmented)
-      Window=Alloc.new_l<byte>((size_t)WinSize,false); // Window=new byte[(size_t)WinSize];
+      Window=Alloc.new_l<byte>((size_t)WinSize+Slack,false); // Window=new byte[(size_t)WinSize];
   }
   catch (std::bad_alloc) // Use the fragmented window in this case.
   {
+  }
+
+  // panplay: no memory for extra space, try the dictionary alone.
+  if (Window==nullptr && Slack>0)
+  {
+    Slack=WinSlack=0;
+    MaxWinSize=(size_t)WinSize;
+    MaxWinMask=MaxWinSize-1;
+    try
+    {
+      Window=Alloc.new_l<byte>((size_t)WinSize,false);
+    }
+    catch (std::bad_alloc)
+    {
+    }
   }
 
   if (Window==nullptr)
@@ -178,9 +210,51 @@ void Unpack::Init(uint64 WinSize,bool Solid)
     // in Unpack::CopyString(), so this memset might be unnecessary now.
 //    memset(Window,0,(size_t)WinSize);
 
-    AllocWinSize=WinSize;
+    AllocWinSize=WinSize+Slack;
     DirtyWinSize=0;
   }
+}
+
+
+// panplay: when a file is larger than the dictionary, the window is written
+// again from its start. If the dictionary does not fit into physical memory,
+// the old pages there are swapped out already and the system reads each of them
+// back just to be overwritten. The window is WinSlack bytes larger than
+// the dictionary, so the data we are going to overwrite in the next WinSlack
+// bytes is out of reach for any valid distance. Let the system drop it.
+// Called every time when we write the unpacked data, so at least once per
+// UNPACK_MAX_WRITE bytes.
+void Unpack::PanplayDiscardAhead()
+{
+#ifdef RARDLL
+  if (WinSlack==0 || Window==nullptr || Fragmented)
+    return;
+
+  size_t CurPtr=WrapUp(UnpPtr);
+  WinTotal+=WrapDown(CurPtr-WinLastPtr);
+  WinLastPtr=CurPtr;
+
+  // Nothing to drop until the entire window is filled for the first time.
+  WinCleanTo=Max(WinCleanTo,(uint64)MaxWinSize);
+  WinCleanTo=Max(WinCleanTo,WinTotal);
+
+  // Drop data in large portions to reduce the number of system calls.
+  if (WinCleanTo-WinTotal>=WinSlack/2)
+    return;
+  uint64 DeadEnd=WinTotal+WinSlack;
+
+  size_t Start=size_t(WinCleanTo%MaxWinSize);
+  size_t Size=size_t(DeadEnd-WinCleanTo);
+  size_t Tail=Min(Size,MaxWinSize-Start);
+  panplay_window_discard(Window,Start,Tail);
+  if (Size>Tail)
+    panplay_window_discard(Window,0,Size-Tail);
+
+  // Only the whole pages are dropped. Return a little back, so the page
+  // on the border of two portions is dropped with the next one.
+  const uint PageReserve=0x10000;
+  WinCleanTo=DeadEnd-Min((size_t)PageReserve,WinSlack/2);
+#endif
 }
 
 
@@ -258,6 +332,8 @@ void Unpack::UnpInitData(bool Solid)
     UnpPtr=WrPtr=0;
     PrevPtr=0;
     FirstWinDone=false;
+    WinTotal=WinCleanTo=0;
+    WinLastPtr=0;
     WriteBorder=Min(MaxWinSize,UNPACK_MAX_WRITE);
   }
   // Filters never share several solid files, so we can safely reset them

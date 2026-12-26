@@ -1,5 +1,6 @@
 #include "install_clock.hpp"
 
+#include "big_memory.hpp"
 #include "panplay/install.hpp"
 #include "panplay/trace.hpp"
 
@@ -119,6 +120,7 @@ void set_running_game_probe(std::function<std::string()> probe) {
 
 InstallClock::InstallClock() : outer_(bound), since_(Clock::now()), window_at_(since_) {
   start_usage_ = window_usage_ = usage_now();
+  start_discarded_ = big_memory_discarded();
   bound = this;
 }
 
@@ -324,7 +326,12 @@ std::string InstallClock::summary(const std::string& name, const std::string& ou
   // 解压的时间大半在等换页时，慢的不是 CPU，是字典放不下、被系统换到了硬盘。
   const bool paging = most == InstallPhase::decode && total_.paging_ms * 2 > total_.ms[static_cast<int>(InstallPhase::decode)];
   std::string context;
-  if (largest_dictionary_ > 0) context += "；字典 " + bytes_text(static_cast<std::int64_t>(largest_dictionary_));
+  if (largest_dictionary_ > 0) {
+    context += "；字典 " + bytes_text(static_cast<std::int64_t>(largest_dictionary_));
+    if (const std::uint64_t dropped = big_memory_discarded() - start_discarded_; dropped > 0) {
+      context += "（用不到的旧内容覆盖前丢掉 " + bytes_text(static_cast<std::int64_t>(dropped)) + "）";
+    }
+  }
   if (game_ms_ > 0 && all > 0) {
     std::string titles;
     for (const std::string& game : games_) titles += (titles.empty() ? "" : "、") + game;

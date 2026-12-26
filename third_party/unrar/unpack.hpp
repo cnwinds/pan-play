@@ -399,6 +399,13 @@ class Unpack:PackDef
     size_t MaxWinMask;
     // panplay: window bytes written by the files since the window was last discarded.
     size_t DirtyWinSize;
+    // panplay: MaxWinSize is the dictionary plus WinSlack, so data in the WinSlack
+    // bytes ahead of UnpPtr is always further back than any valid distance.
+    size_t WinSlack;
+    uint64 WinTotal;   // Bytes put to window since its start, wraps included.
+    uint64 WinCleanTo; // Same scale, window is ready to be overwritten up to here.
+    size_t WinLastPtr; // UnpPtr when WinTotal was updated.
+    void PanplayDiscardAhead();
 
     bool ExtraDist; // Allow distances up to 1 TB.
 

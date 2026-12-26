@@ -1084,6 +1084,124 @@ int big_memory_test() {
   if (!kept) return fail("字典内存丢掉内容后写不进去");
   if (total < dropped) return fail("没记下丢掉了多少字典内存");
   if (big_memory_in_use() != 0) return fail("字典内存测试后没有还掉");
+  if (window_slack(512u << 20) != 0) return fail("放得进内存的字典也多留了一段");
+  if (window_slack(4ull << 30) != 64u << 20) return fail("4 GB 的字典没有多留一段");
+  return 0;
+}
+
+// 比字典大的文件把窗口写满几圈：每圈覆盖前要丢掉旧内容，还能被引用到的一个字节都不能丢。
+int window_wrap_test() {
+  constexpr std::size_t kDictionary = 4u << 20;
+  constexpr std::size_t kSlack = 8u << 20;
+  constexpr std::size_t kPiece = 64u << 10;
+  // 一半内容抄前面的，其中一半离得差一点就到字典那么远：丢早了马上就错。
+  const auto far_copies = [](std::size_t size, std::uint64_t seed, const std::vector<std::uint8_t>& head) {
+    std::vector<std::uint8_t> out = head;
+    out.reserve(size + kPiece);
+    const auto next = [&seed] {
+      seed ^= seed << 13;
+      seed ^= seed >> 7;
+      seed ^= seed << 17;
+      return seed;
+    };
+    while (out.size() < size) {
+      const std::uint64_t kind = next() % 4;
+      const std::size_t longest = kDictionary - 1024;
+      const std::size_t distance = kind == 2 ? longest - next() % 4096 : kPiece + next() % (longest - kPiece);
+      if (kind >= 2 && out.size() >= distance) {
+        const std::size_t from = out.size() - distance;
+        out.insert(out.end(), out.begin() + static_cast<std::ptrdiff_t>(from), out.begin() + static_cast<std::ptrdiff_t>(from + kPiece));
+      } else {
+        for (std::size_t i = 0; i < kPiece / 8; ++i) {
+          const std::uint64_t word = next();
+          const auto* bytes = reinterpret_cast<const std::uint8_t*>(&word);
+          out.insert(out.end(), bytes, bytes + 8);
+        }
+      }
+    }
+    out.resize(size);
+    return out;
+  };
+  const auto first = far_copies(30u << 20, 0x9E3779B97F4A7C15ull, {});
+  // 固实时第二个文件开头抄第一个文件的结尾，跨文件也要引用得到。
+  const auto second = far_copies(14u << 20, 0xD1B54A32D192ED03ull, {first.end() - (2 << 20), first.end()});
+
+  const auto root = std::filesystem::temp_directory_path() / "panplay-window-wrap-test";
+  std::error_code ignored;
+  std::filesystem::remove_all(root, ignored);
+  std::filesystem::create_directories(root);
+  struct Cleanup {
+    std::filesystem::path path;
+    ~Cleanup() {
+      set_window_slack_for_test(0, 0);
+      set_big_memory_limit(0);
+      std::error_code remove_error;
+      std::filesystem::remove_all(path, remove_error);
+    }
+  } cleanup{root};
+  const auto save = [&](const char* name, const std::vector<std::uint8_t>& bytes) {
+    std::ofstream out(root / name, std::ios::binary);
+    out.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+  };
+  save("a.bin", first);
+  save("b.bin", second);
+
+  FakeDrive drive;
+  for (const bool solid : {false, true}) {
+    const std::string name = solid ? "solid" : "plain";
+    const auto rar = root / (name + ".rar");
+    if (!run_rar(std::string("a -ep -idq -y -ma5 -m3 -md4m ") + (solid ? "-s " : "-s- ") + shell_quoted(rar) + " " +
+                 shell_quoted(root / "a.bin") + " " + shell_quoted(root / "b.bin"))) {
+      return fail("RAR 没能生成比字典大的测试 RAR");
+    }
+    std::ifstream in(rar, std::ios::binary);
+    std::vector<std::uint8_t> packed(std::istreambuf_iterator<char>(in), {});
+    if (packed.empty() || packed.size() > (first.size() + second.size()) * 7 / 10) {
+      return fail("测试 RAR 没有用上离得远的重复内容: " + std::to_string(packed.size()));
+    }
+    drive.add("/apps/panplay/Wrap " + std::string(solid ? "CUSA44442" : "CUSA44441") + "/game.rar", std::move(packed));
+  }
+
+  struct Case {
+    const char* label;
+    bool solid;
+    std::size_t slack;
+    std::size_t memory_limit;
+    std::uint64_t least;  // 至少丢掉这么多：每个文件（固实时是整串）超出窗口的部分
+  };
+  const Case cases[] = {
+      {"不多留", false, 0, 0, 0},
+      {"普通", false, kSlack, 0, (30u + 14u - 12u * 2) << 20},
+      {"固实", true, kSlack, 0, (30u + 14u - 12u) << 20},
+      {"多留的要不到内存", false, kSlack, kDictionary, 0},
+      {"固实、多留的要不到内存", true, kSlack, kDictionary, 0},
+  };
+  for (const Case& test : cases) {
+    const std::string label = std::string("窗口写满几圈（") + test.label + "）";
+    const std::string title = test.solid ? "CUSA44442" : "CUSA44441";
+    auto local = make_local_sink((root / "out").u8string());
+    InstallRequest request;
+    request.source_dir = "/apps/panplay/Wrap " + title;
+    request.dest_prefix = "/data/homebrew";
+    set_window_slack_for_test(kDictionary, test.slack);
+    set_big_memory_limit(test.memory_limit);
+    const std::uint64_t before = big_memory_discarded();
+    const InstallResult installed = install_game(drive, *local, request);
+    const std::uint64_t dropped = big_memory_discarded() - before;
+    set_window_slack_for_test(0, 0);
+    set_big_memory_limit(0);
+    if (installed.status != "installed") return fail(label + "没装好: " + installed.message);
+    if (test.least == 0 ? dropped != 0 : dropped < test.least) {
+      return fail(label + "丢掉的旧内容不对: " + std::to_string(dropped) + "，至少该有 " + std::to_string(test.least));
+    }
+    std::vector<std::uint8_t> got;
+    std::string error = local->read_file("/data/homebrew/" + title + "/a.bin", &got, first.size() + 1);
+    if (!error.empty() || got != first) return fail(label + "第一个文件内容不对 " + error);
+    error = local->read_file("/data/homebrew/" + title + "/b.bin", &got, second.size() + 1);
+    if (!error.empty() || got != second) return fail(label + "第二个文件内容不对 " + error);
+    if (big_memory_in_use() != 0) return fail(label + "装完后字典内存没有还掉");
+    std::filesystem::remove_all(root / "out", ignored);
+  }
   return 0;
 }
 
@@ -2883,6 +3001,7 @@ int run_install_pipeline_self_test() {
   if (const int code = download_sim_tests()) return code;
   if (const int code = speed_test_tests()) return code;
   if (const int code = big_memory_test()) return code;
+  if (const int code = window_wrap_test()) return code;
   if (const int code = install_clock_test()) return code;
   if (const int code = game_root_test()) return code;
   if (const int code = package_and_duplicate_test()) return code;

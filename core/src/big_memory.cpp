@@ -6,6 +6,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <limits>
 
 #if defined(_WIN32)
@@ -24,11 +25,15 @@ constexpr std::size_t kHeader = 64;
 constexpr std::size_t kSystemThreshold = 1u << 20;
 // 前面的文件在字典里写过这么多才清：PS5 上盘游只能常驻约 1.5 GB，写得少的那段一直在内存里，清了反而要重新缺页。
 constexpr std::size_t kWindowReuseThreshold = std::size_t(1) << 30;
+// 字典这么大时窗口多留一段，绕回开头覆盖前先丢掉旧内容。64 MB 每次丢 32 MB 左右，调用次数少，多占的地址也不多。
+constexpr std::size_t kWindowSlack = std::size_t(64) << 20;
 
 std::atomic<std::uint64_t> in_use{0};
 std::atomic<std::uint64_t> peak{0};
 std::atomic<std::size_t> limit{0};
 std::atomic<std::uint64_t> discarded{0};
+std::atomic<std::size_t> test_min_window{0};
+std::atomic<std::size_t> test_slack{0};
 
 void* system_alloc(std::size_t bytes) {
 #if defined(_WIN32)
@@ -71,6 +76,24 @@ bool system_discard(void* start, std::size_t bytes) {
 #endif
 }
 
+// 丢掉块里 [offset, offset + bytes) 中的整页，两头不满一页的留着。
+std::size_t discard_range(void* address, std::size_t offset, std::size_t bytes) {
+  if (address == nullptr || bytes == 0) return 0;
+  const std::size_t total = *static_cast<std::size_t*>(static_cast<void*>(static_cast<char*>(address) - kHeader));
+  if (total < kSystemThreshold) return 0;
+  const std::size_t size = total - kHeader;
+  if (offset >= size) return 0;
+  if (bytes > size - offset) bytes = size - offset;
+  const std::size_t page = page_size();
+  const auto from = reinterpret_cast<std::uintptr_t>(address) + offset;
+  const std::uintptr_t start = (from + page - 1) / page * page;
+  const std::uintptr_t end = (from + bytes) / page * page;
+  if (end <= start) return 0;
+  if (!system_discard(reinterpret_cast<void*>(start), end - start)) return 0;
+  discarded.fetch_add(end - start);
+  return end - start;
+}
+
 }  // namespace
 
 void* big_alloc(std::size_t size) {
@@ -100,20 +123,7 @@ void big_free(void* address) {
   }
 }
 
-std::size_t big_discard(void* address, std::size_t bytes) {
-  if (address == nullptr || bytes == 0) return 0;
-  const std::size_t total = *static_cast<std::size_t*>(static_cast<void*>(static_cast<char*>(address) - kHeader));
-  if (total < kSystemThreshold) return 0;
-  if (bytes > total - kHeader) bytes = total - kHeader;
-  const std::size_t page = page_size();
-  const auto from = reinterpret_cast<std::uintptr_t>(address);
-  const std::uintptr_t start = (from + page - 1) / page * page;
-  const std::uintptr_t end = (from + bytes) / page * page;
-  if (end <= start) return 0;
-  if (!system_discard(reinterpret_cast<void*>(start), end - start)) return 0;
-  discarded.fetch_add(end - start);
-  return end - start;
-}
+std::size_t big_discard(void* address, std::size_t bytes) { return discard_range(address, 0, bytes); }
 
 std::uint64_t big_memory_in_use() { return in_use.load(); }
 std::uint64_t big_memory_peak() { return peak.load(); }
@@ -136,8 +146,27 @@ bool window_reuse(void* window, std::size_t used) {
   return true;
 }
 
+std::size_t window_slack(std::uint64_t window) {
+  if (const std::size_t slack = test_slack.load(); slack > 0) return window >= test_min_window.load() ? slack : 0;
+  return window >= kWindowReuseThreshold ? kWindowSlack : 0;
+}
+
+void window_discard(void* window, std::size_t offset, std::size_t bytes) {
+  if (test_slack.load() > 0) std::memset(static_cast<char*>(window) + offset, 0xDD, bytes);
+  discard_range(window, offset, bytes);
+}
+
+void set_window_slack_for_test(std::size_t min_window, std::size_t slack) {
+  test_min_window.store(min_window);
+  test_slack.store(slack);
+}
+
 }  // namespace panplay
 
 extern "C" void* panplay_big_alloc(std::size_t size) { return panplay::big_alloc(size); }
 extern "C" void panplay_big_free(void* address) { panplay::big_free(address); }
 extern "C" bool panplay_window_reuse(void* window, std::size_t used) { return panplay::window_reuse(window, used); }
+extern "C" std::size_t panplay_window_slack(unsigned long long window) { return panplay::window_slack(window); }
+extern "C" void panplay_window_discard(void* window, std::size_t offset, std::size_t bytes) {
+  panplay::window_discard(window, offset, bytes);
+}
