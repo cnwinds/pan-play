@@ -221,7 +221,9 @@ struct DownloadSession::Impl {
     ticker = std::thread([this] { tick_main(); });
   }
 
+  // 收尾时（shutdown 已经在等或等完了连接线程）调度还可能要求加连接，这时再开就没人等它退出，析构会让整个进程终止。
   void spawn_locked() {
+    if (stop) return;
     while (static_cast<int>(lanes.size()) < scheduler->target_lanes()) {
       auto lane = std::make_unique<Lane>();
       Lane* raw = lane.get();
