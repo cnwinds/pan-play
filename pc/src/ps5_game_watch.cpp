@@ -15,10 +15,12 @@
 #include <sys/event.h>
 #include <sys/mount.h>
 #include <sys/param.h>
+#include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/uio.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cctype>
 #include <cerrno>
 #include <chrono>
@@ -26,8 +28,12 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
+#include <functional>
 #include <initializer_list>
+#include <iterator>
 #include <map>
+#include <mutex>
 #include <optional>
 #include <set>
 #include <string>
@@ -41,11 +47,20 @@ using Clock = std::chrono::steady_clock;
 
 constexpr const char* kSandboxRoot = "/mnt/sandbox";
 constexpr const char* kBackportsRoot = "/data/homebrew/backports";
+constexpr const char* kAppMetaRoot = "/user/appmeta";
+// 挂进移植、自制游戏沙盒的目录（见 docs/adr/0017）。
+constexpr const char* kDataDir = "/data";
 // 进程刚执行时 AppInfo 里可能还没有 Title ID（同 ShadowMountPlus），隔一会儿再查。
 constexpr auto kAppInfoRetry = std::chrono::milliseconds(20);
 constexpr auto kAppInfoGiveUp = std::chrono::seconds(3);
 constexpr auto kUnmountRetry = std::chrono::milliseconds(500);
 constexpr auto kUnmountGiveUp = std::chrono::seconds(30);
+// 游戏退出后沙盒里还挂着 /data，系统清理沙盒会卡住（Kraken Mount 记的后果是主机断电）：卸得勤一些，
+// 过了 kUnmountGiveUp 也不放弃，改成隔 kStuckRetry 再试。
+constexpr auto kDataUnmountRetry = std::chrono::milliseconds(50);
+constexpr auto kStuckRetry = std::chrono::seconds(5);
+// 挂着 /data 的游戏隔这么久看一眼进程还在不在，免得漏了退出事件没人卸。
+constexpr auto kAliveCheck = std::chrono::seconds(2);
 // 沙盒一出现就每毫秒看一次系统库目录、/app0 挂好没有，最多这么久；之后每 10 毫秒看一次，直到游戏进程执行，
 // 沙盒出现 11 秒还没有进程就不等了（同 Kraken Mount）。
 constexpr auto kReadyPoll = std::chrono::milliseconds(1);
@@ -75,6 +90,8 @@ struct Sandbox {
   Clock::time_point seen;
   Clock::time_point exec_seen;
   int pid = 0;  // 游戏进程，还没执行时为 0
+  std::vector<int> earlier;  // 游戏换新进程之前的进程，可能还在运行
+  bool abandoned = false;    // 出现 11 秒还没有游戏进程，不等了
   bool managed = false;
   // 不是盘游注册的游戏：等 /app0 挂好最终那个，才知道叠哪个 fakelib、是不是明文 fPKG。
   bool app0_wait = false;
@@ -95,15 +112,28 @@ struct Sandbox {
   int redirects = -1;
   std::string redirect_error;
 
-  bool settled() const { return fakelib_settled && redirect_settled; }
-  // 启动经过要记下来的：盘游注册的、带 backport 的、叠了游戏自带 fakelib 的。
-  bool tracked() const { return managed || !backport.empty() || !fakelib_kind.empty(); }
+  bool data_wanted = false;  // 移植、自制游戏，由盘游把 /data 挂进沙盒
+  bool data_settled = true;  // 挂好了、挂失败了、系统已经挂了、不用挂
+  std::string data_dir;      // 挂在哪里，没挂上、不归盘游卸时为空
+  std::string data_from;     // 挂上后系统记的来源，卸之前核对，不是它的不碰
+  bool data_made = false;    // 挂载点目录是盘游建的，卸掉后删
+  std::string data_error;
+
+  bool settled() const { return fakelib_settled && redirect_settled && data_settled; }
+  // 启动经过要记下来的：盘游注册的、带 backport 的、叠了游戏自带 fakelib 的、要挂 /data 的。
+  bool tracked() const { return managed || !backport.empty() || !fakelib_kind.empty() || data_wanted; }
 };
 
+enum class MountKind { fakelib, data };
+
 struct PendingUnmount {
+  MountKind kind;
   std::string title_id;
-  std::string lib_dir;
+  std::string dir;
+  std::string from;  // 只有 /data 的核对来源
+  bool made_dir;     // 卸掉后把挂载点目录也删掉
   Clock::time_point give_up;
+  bool stuck = false;  // 过了 give_up 还卸不掉（只有 /data 会留到这时）
 };
 
 struct PendingRelease {
@@ -118,6 +148,10 @@ std::map<int, std::string> games;
 std::map<std::string, Sandbox> sandboxes;
 std::vector<PendingUnmount> pending_unmounts;
 std::vector<PendingRelease> pending_releases;
+
+// 盘游挂着、还没卸掉的 /data，挂载点到 Title ID。退出盘游前要看，别的线程也会读。
+std::mutex data_mounts_mu;
+std::map<std::string, std::string> data_mounts;
 
 std::int64_t unix_ms() {
   return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch())
@@ -159,6 +193,27 @@ std::string sandbox_title(const std::string& name) {
   return game_title(id) ? id : "";
 }
 
+// path 上最上面那层挂载的类型和来源，path 不是挂载点时都为空。
+struct MountTop {
+  std::string type;
+  std::string from;
+};
+
+MountTop mount_top(const std::string& path) {
+  struct statfs st {};
+  if (statfs(path.c_str(), &st) != 0 || path != st.f_mntonname) return {};
+  return {st.f_fstypename, st.f_mntfromname};
+}
+
+// 移植、自制游戏：显示用的 param.json 里两个版本都是 0。主机装好的、盘游注册的游戏那里都有一份。
+bool homebrew_title(const std::string& title_id) {
+  std::ifstream in(std::string(kAppMetaRoot) + "/" + title_id + "/param.json", std::ios::binary);
+  if (!in) return false;
+  return panplay::homebrew_param(std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>()));
+}
+
+std::string data_mount_point(const std::string& sandbox) { return std::string(kSandboxRoot) + "/" + sandbox + "/data"; }
+
 std::set<std::string> list_sandboxes() {
   std::set<std::string> names;
   std::error_code ec;
@@ -190,23 +245,41 @@ std::string latest_sandbox(const std::string& title_id) {
 std::string sandbox_lib(const std::string& name, bool mounted) {
   std::error_code ec;
   for (fs::directory_iterator it(fs::path(kSandboxRoot) / name, ec), end; !ec && it != end; it.increment(ec)) {
-    if (it->path().filename() == "app0") continue;
+    if (it->path().filename() == "app0" || it->path().filename() == "data") continue;
     const fs::path lib = it->path() / "common" / "lib";
     std::error_code entry_ec;
     if (!fs::is_directory(lib, entry_ec)) continue;
     const std::string text = lib.string();
-    if (!mounted) return text;
-    struct statfs st {};
-    if (statfs(text.c_str(), &st) == 0 && text == st.f_mntonname) return text;
+    if (!mounted || !mount_top(text).type.empty()) return text;
   }
   return "";
 }
 
 // 主机把这个游戏当明文 fPKG 读（/mnt/sandbox/pfsmnt/<ID>-app0 是 ppr_pfs）。
 bool plaintext_package(const std::string& title_id) {
-  const std::string path = std::string(kSandboxRoot) + "/pfsmnt/" + title_id + "-app0";
-  struct statfs st {};
-  return statfs(path.c_str(), &st) == 0 && path == st.f_mntonname && std::strcmp(st.f_fstypename, "ppr_pfs") == 0;
+  return mount_top(std::string(kSandboxRoot) + "/pfsmnt/" + title_id + "-app0").type == "ppr_pfs";
+}
+
+// 先用进程原来的身份做（见 docs/adr/0008），被拒绝时换特权身份再试一次。attempt 失败时返回原因、把 errno 记进 *failure。
+std::string with_auth_fallback(const std::function<std::string(int*)>& attempt) {
+  int failure = 0;
+  std::string error = attempt(&failure);
+  if (!error.empty() && (failure == EPERM || failure == EACCES)) {
+    panplay::log_info(error + "，换特权身份再试");
+    error = with_privileged_auth([&] { return attempt(&failure); });
+  }
+  return error;
+}
+
+// 不强卸。返回 errno，成功为 0。
+int unmount_dir(const std::string& dir) {
+  int failure = 0;
+  with_auth_fallback([&](int* code) -> std::string {
+    failure = unmount(dir.c_str(), 0) == 0 ? 0 : errno;
+    *code = failure;
+    return failure == 0 ? "" : "卸 " + dir + " 失败：" + std::strerror(failure);
+  });
+  return failure;
 }
 
 // unionfs 的参数照 ShadowMountPlus，不接受时退回不带参数（同 BackPork）。
@@ -222,23 +295,27 @@ int nmount_unionfs(const std::string& from, const std::string& to, bool options)
 }
 
 std::string mount_overlay(const std::string& from, const std::string& to) {
-  int failure = 0;
-  const auto attempt = [&]() -> std::string {
+  return with_auth_fallback([&](int* failure) -> std::string {
     if (nmount_unionfs(from, to, true) == 0) return "";
     const int with_options = errno;
     if (nmount_unionfs(from, to, false) == 0) {
       PANPLAY_DEBUG("unionfs 不接受 ShadowMountPlus 的参数（" + std::string(std::strerror(with_options)) + "），已不带参数挂上");
       return "";
     }
-    failure = errno;
-    return "把 " + from + " 叠到 " + to + " 失败：" + std::strerror(failure);
-  };
-  std::string error = attempt();
-  if (!error.empty() && (failure == EPERM || failure == EACCES)) {
-    panplay::log_info(error + "，换特权身份再试");
-    error = with_privileged_auth(attempt);
-  }
-  return error;
+    *failure = errno;
+    return "把 " + from + " 叠到 " + to + " 失败：" + std::strerror(*failure);
+  });
+}
+
+// 可读写地挂（同 ShadowMountPlus、Kraken Mount）。
+std::string mount_nullfs(const std::string& from, const std::string& to) {
+  return with_auth_fallback([&](int* failure) -> std::string {
+    const auto entry = [](const char* text) { return iovec{const_cast<char*>(text), std::strlen(text) + 1}; };
+    iovec items[] = {entry("fstype"), entry("nullfs"), entry("from"), entry(from.c_str()), entry("fspath"), entry(to.c_str())};
+    if (nmount(items, sizeof(items) / sizeof(items[0]), 0) == 0) return "";
+    *failure = errno;
+    return "把 " + from + " 挂到 " + to + " 失败：" + std::strerror(*failure);
+  });
 }
 
 // fakelib 里不能叠的库改名留着（加 .panplay-skip），不删用户的文件。改不了名（只读）时照样叠上去。
@@ -268,6 +345,9 @@ std::optional<Sandbox> new_sandbox(const std::string& name, const std::string& t
   box.name = name;
   box.title_id = title_id;
   box.seen = seen;
+  // ShadowMountPlus、Kraken Mount 自己会挂 /data；BackPork 不挂。
+  box.data_wanted = homebrew_title(title_id) && backport_redirector() == "panplay";
+  box.data_settled = !box.data_wanted;
   box.fakelib_by = fakelib_mounter();
   const std::string source = managed_game_source(title_id);
   if (!source.empty()) {
@@ -285,9 +365,9 @@ std::optional<Sandbox> new_sandbox(const std::string& name, const std::string& t
   }
   if (box.fakelib_by != "panplay") {
     box.fakelib_settled = true;
-    if (box.backport.empty()) return std::nullopt;
+    if (box.backport.empty() && !box.data_wanted) return std::nullopt;
   }
-  box.app0_wait = !box.settled();
+  box.app0_wait = !box.fakelib_settled || !box.redirect_settled;
   return box;
 }
 
@@ -360,8 +440,72 @@ void mount_fakelib(Sandbox& box, bool at_exec) {
                              : "沙盒出现后 " + std::to_string(ms_between(box.seen, now)) + " 毫秒，在游戏进程执行之前"));
 }
 
+// 这个 /data 归盘游卸了。
+void hold_data(Sandbox& box, const std::string& dir, const std::string& from) {
+  box.data_dir = dir;
+  box.data_from = from;
+  std::lock_guard<std::mutex> lock(data_mounts_mu);
+  data_mounts[dir] = box.title_id;
+}
+
+void forget_data(const std::string& dir) {
+  std::lock_guard<std::mutex> lock(data_mounts_mu);
+  data_mounts.erase(dir);
+}
+
+// 建好挂载点、挂上、核对。成功时 *from 是系统记的来源；失败时返回原因，什么都不留下。
+std::string attach_data(const std::string& target, std::string* from, bool* made) {
+  std::string error = with_auth_fallback([&](int* failure) -> std::string {
+    if (mkdir(target.c_str(), 0777) == 0) {
+      *made = true;
+      return "";
+    }
+    *failure = errno;
+    return *failure == EEXIST ? "" : "建不了 " + target + "：" + std::strerror(*failure);
+  });
+  if (error.empty()) error = mount_nullfs(kDataDir, target);
+  if (error.empty()) {
+    const MountTop top = mount_top(target);
+    if (top.type == "nullfs") {
+      *from = top.from;
+      return "";
+    }
+    // 认不出自己挂的，退出时就没法放心卸：游戏还没用上，现在就卸掉。
+    unmount_dir(target);
+    error = "挂上后在 " + target + " 看不到它";
+  }
+  if (*made) rmdir(target.c_str());
+  *made = false;
+  return error;
+}
+
+// 把 /data 挂进沙盒：移植游戏的配置、缓存、存档写死在 /data 下面，沙盒里没有它就启动不了（见 docs/adr/0017）。
+void mount_data(Sandbox& box, bool at_exec) {
+  // 系统库目录挂好了，说明 ShellCore 已经在布置沙盒；它自己要挂 /data 的话，不和它抢。
+  if (!at_exec && sandbox_lib(box.name, true).empty()) return;
+  box.data_settled = true;
+  const std::string target = data_mount_point(box.name);
+  if (const MountTop top = mount_top(target); !top.type.empty()) {
+    // 来源正好是 /data 的是上次留下没人卸的，接着用、归盘游卸；别的（有的固件上 ShellCore 会挂 /user/data）不碰。
+    if (top.type == "nullfs" && top.from == kDataDir) hold_data(box, target, top.from);
+    panplay::log_info(box.title_id + " 的沙盒里已经有 /data（" + top.type + "，来自 " + top.from + "），不再挂");
+    return;
+  }
+  std::string from;
+  box.data_error = attach_data(target, &from, &box.data_made);
+  if (!box.data_error.empty()) {
+    panplay::log_warn("没能把 /data 挂进 " + box.title_id + " 的沙盒：" + box.data_error);
+    notify("盘游没能把 /data 挂进 " + box.title_id + "，它可能启动不了：" + box.data_error);
+    return;
+  }
+  hold_data(box, target, from);
+  panplay::log_info("已把 /data 挂到 " + target + "，沙盒出现后 " + std::to_string(ms_between(box.seen, Clock::now())) +
+                    " 毫秒，" + (at_exec ? "游戏进程已经执行" : "在游戏进程执行之前"));
+}
+
 // 看一眼沙盒，能做的就做。at_exec 是游戏进程已经执行：最后一次机会，做不了的就不做了。
 void step(Sandbox& box, bool at_exec) {
+  if (!box.data_settled) mount_data(box, at_exec);
   if (box.app0_wait && !box.app0_ready) {
     const RedirectOutcome app0 = installed_app0_state(box.title_id, box.name);
     box.app0_ready = app0.state == RedirectState::done && app0.error.empty();
@@ -373,19 +517,9 @@ void step(Sandbox& box, bool at_exec) {
   if (!box.fakelib_settled) mount_fakelib(box, at_exec);
 }
 
-// 沙盒刚出现：每毫秒看一次，赶在游戏进程执行之前叠好、放好（同 Kraken Mount）。最多等 kReadyWait。
-void fast_path(Sandbox& box) {
-  const fs::path root = fs::path(kSandboxRoot) / box.name;
-  while (!box.settled()) {
-    step(box, false);
-    std::error_code ec;
-    if (box.settled() || Clock::now() - box.seen >= kReadyWait || !fs::is_directory(root, ec)) break;
-    std::this_thread::sleep_for(kReadyPoll);
-  }
-}
-
 void report(const Sandbox& box, int pid) {
   auto& launches = panplay::game_launches();
+  if (!box.data_error.empty()) launches.data_failed(pid, box.data_error);
   if (!box.fakelib_kind.empty()) {
     if (box.fakelib_by == "panplay") {
       launches.fakelib(pid, box.fakelib_kind, box.fakelib_by, box.fakelib_error, box.mount_ms);
@@ -402,16 +536,31 @@ void report(const Sandbox& box, int pid) {
 void retry_unmounts() {
   const auto now = Clock::now();
   for (auto it = pending_unmounts.begin(); it != pending_unmounts.end();) {
-    struct statfs st {};
-    const bool ours = statfs(it->lib_dir.c_str(), &st) == 0 && it->lib_dir == st.f_mntonname &&
-                      std::strcmp(st.f_fstypename, "unionfs") == 0;
-    if (!ours || unmount(it->lib_dir.c_str(), 0) == 0 || errno == ENOENT || errno == EINVAL) {
-      PANPLAY_DEBUG("已卸掉 " + it->title_id + " 的 fakelib：" + it->lib_dir);
+    const bool data = it->kind == MountKind::data;
+    const std::string what = it->title_id + (data ? " 沙盒里的 /data" : " 的 fakelib");
+    const MountTop top = mount_top(it->dir);
+    const bool ours = data ? top.type == "nullfs" && top.from == it->from : top.type == "unionfs";
+    const int failure = ours ? unmount_dir(it->dir) : 0;
+    if (failure == 0 || failure == ENOENT || failure == EINVAL) {
+      // 只删空目录；上面要是还挂着别的，rmdir 会失败，留着。
+      if (it->made_dir) rmdir(it->dir.c_str());
+      if (data) {
+        forget_data(it->dir);
+        panplay::log_info((ours ? "已卸掉 " : "不用再卸 ") + what + "：" + it->dir);
+      } else {
+        PANPLAY_DEBUG("已卸掉 " + what + "：" + it->dir);
+      }
       it = pending_unmounts.erase(it);
-    } else if (errno == EBUSY && now < it->give_up) {
+    } else if (failure == EBUSY && now < it->give_up) {
+      ++it;
+    } else if (data) {
+      if (!it->stuck) panplay::log_warn("一直卸不掉 " + what + "（" + it->dir + "）：" + std::strerror(failure) + "，接着隔几秒试一次");
+      it->stuck = true;
+      // 不为它拦着退出盘游：下次启动会接着卸。
+      forget_data(it->dir);
       ++it;
     } else {
-      panplay::log_warn("卸不掉 " + it->title_id + " 的 fakelib（" + it->lib_dir + "）：" + errno_text());
+      panplay::log_warn("卸不掉 " + what + "（" + it->dir + "）：" + std::strerror(failure));
       it = pending_unmounts.erase(it);
     }
   }
@@ -432,13 +581,40 @@ void retry_releases() {
   }
 }
 
-// 游戏退出、沙盒没了：卸掉叠上的 fakelib，撤掉重定向。
-void clean_up(const Sandbox& box) {
+// 把挂着的 /data 交给 retry_unmounts 去卸。
+void release_data(Sandbox& box) {
+  if (box.data_dir.empty()) return;
+  pending_unmounts.push_back(
+      {MountKind::data, box.title_id, box.data_dir, box.data_from, box.data_made, Clock::now() + kUnmountGiveUp});
+  box.data_dir.clear();
+  box.data_made = false;
+}
+
+// 游戏退出、沙盒没了：卸掉 /data 和叠上的 fakelib，撤掉重定向。
+void clean_up(Sandbox& box) {
   const auto give_up = Clock::now() + kUnmountGiveUp;
-  if (!box.lib_dir.empty()) pending_unmounts.push_back({box.title_id, box.lib_dir, give_up});
+  release_data(box);
+  if (!box.lib_dir.empty()) pending_unmounts.push_back({MountKind::fakelib, box.title_id, box.lib_dir, "", false, give_up});
   if (box.redirected) pending_releases.push_back({box.title_id, box.name, give_up});
   retry_unmounts();
   retry_releases();
+}
+
+// 沙盒刚出现：每毫秒看一次，赶在游戏进程执行之前叠好、放好（同 Kraken Mount）。最多等 kReadyWait。
+// 等的时候，上一个游戏留下没卸掉的照样接着卸。
+void fast_path(Sandbox& box) {
+  const fs::path root = fs::path(kSandboxRoot) / box.name;
+  auto next_unmount = Clock::now() + kDataUnmountRetry;
+  while (!box.settled()) {
+    step(box, false);
+    std::error_code ec;
+    if (box.settled() || Clock::now() - box.seen >= kReadyWait || !fs::is_directory(root, ec)) break;
+    if (!pending_unmounts.empty() && Clock::now() >= next_unmount) {
+      retry_unmounts();
+      next_unmount = Clock::now() + kDataUnmountRetry;
+    }
+    std::this_thread::sleep_for(kReadyPoll);
+  }
 }
 
 void on_sandbox_change(std::set<std::string>& known) {
@@ -463,18 +639,23 @@ void on_sandbox_change(std::set<std::string>& known) {
   known = std::move(now);
 }
 
-// 沙盒出现后还没做完的接着看；11 秒还没有游戏进程就不等了，做好的留到沙盒没了再撤。
+// 沙盒出现后还没做完的接着看；11 秒还没有游戏进程就不等了，做好的留到沙盒没了再撤。/data 不能留：它挂着沙盒就清不掉。
 void poll_sandboxes() {
   const auto now = Clock::now();
   for (auto& [name, box] : sandboxes) {
-    if (box.pid != 0 || box.settled()) continue;
+    if (box.pid != 0 || box.abandoned) continue;
     if (now - box.seen < kNoExecGiveUp) {
-      step(box, false);
+      if (!box.settled()) step(box, false);
       continue;
     }
-    panplay::log_info(box.title_id + " 的沙盒出现 11 秒了还没有游戏进程，不再等系统库目录、/app0：" + name);
+    if (!box.settled()) {
+      panplay::log_info(box.title_id + " 的沙盒出现 11 秒了还没有游戏进程，不再等系统库目录、/app0：" + name);
+    }
+    box.abandoned = true;
     box.fakelib_settled = true;
     box.redirect_settled = true;
+    box.data_settled = true;
+    release_data(box);
   }
 }
 
@@ -482,12 +663,21 @@ void poll_sandboxes() {
 void adopt_pending(Sandbox& box) {
   const std::string inside = std::string(kSandboxRoot) + "/" + box.name + "/";
   for (auto it = pending_unmounts.begin(); it != pending_unmounts.end();) {
-    if (box.fakelib_settled || it->lib_dir.compare(0, inside.size(), inside) != 0) {
+    const bool data = it->kind == MountKind::data;
+    if ((data ? box.data_settled : box.fakelib_settled) || it->dir.compare(0, inside.size(), inside) != 0) {
       ++it;
       continue;
     }
+    if (data) {
+      hold_data(box, it->dir, it->from);
+      box.data_made = it->made_dir;
+      box.data_settled = true;
+      panplay::log_info(box.title_id + " 又起了新进程，接着用还没卸掉的 /data");
+      it = pending_unmounts.erase(it);
+      continue;
+    }
     if (box.fakelib_kind.empty()) box.fakelib_kind = panplay::pick_fakelib(fs::path(kSandboxRoot) / box.name / "app0");
-    box.lib_dir = it->lib_dir;
+    box.lib_dir = it->dir;
     box.fakelib_settled = true;
     box.mount_ms = 0;
     panplay::log_info(box.title_id + " 又起了新进程，接着用还没卸掉的 " + box.fakelib_kind);
@@ -515,6 +705,13 @@ Sandbox* sandbox_for_exec(const std::string& title_id) {
   return found;
 }
 
+// 游戏进程起来了：记下它，等它退出。
+void attach(int kq, Sandbox& box, int pid) {
+  box.pid = pid;
+  games[pid] = box.title_id;
+  watch_exit(kq, pid);
+}
+
 // 返回 false 表示 AppInfo 还没准备好，要再查。
 bool handle_exec(int kq, int pid, Clock::time_point seen) {
   if (games.count(pid) != 0) return true;
@@ -532,19 +729,24 @@ bool handle_exec(int kq, int pid, Clock::time_point seen) {
   const bool replacing = box->pid != 0;
   if (!replacing) {
     box->exec_seen = seen;
+    // 等了 11 秒当它不来了、/data 已经卸掉的，这时再挂上。
+    if (box->abandoned && box->data_wanted && box->data_dir.empty()) {
+      box->data_settled = false;
+      adopt_pending(*box);
+    }
     step(*box, true);
+  } else {
+    box->earlier.push_back(box->pid);
   }
   if (!box->tracked()) {
     const std::string name = box->name;
     sandboxes.erase(name);
     return true;
   }
-  box->pid = pid;
-  games[pid] = title_id;
   panplay::log_info("主机上启动了 " + title_id + "，进程 " + std::to_string(pid) +
                     (replacing ? "（游戏换了新进程，沙盒里做好的接着用）" : ""));
   panplay::game_launches().exec(title_id, pid, unix_ms());
-  watch_exit(kq, pid);
+  attach(kq, *box, pid);
   report(*box, pid);
   return true;
 }
@@ -553,14 +755,67 @@ void handle_exit(int pid) {
   pending_execs.erase(pid);
   if (games.erase(pid) == 0) return;
   panplay::game_launches().exited(pid, unix_ms());
+  // 退出了还没被父进程收走的，kill 仍说它在，所以这里就划掉。
+  for (auto& [name, box] : sandboxes) {
+    box.earlier.erase(std::remove(box.earlier.begin(), box.earlier.end(), pid), box.earlier.end());
+  }
   for (auto it = sandboxes.begin(); it != sandboxes.end(); ++it) {
-    if (it->second.pid != pid) continue;
-    if (!it->second.lib_dir.empty() || it->second.redirected) {
-      panplay::log_info(it->second.title_id + " 的进程 " + std::to_string(pid) + " 退出了，卸掉 fakelib、撤掉 backport 重定向");
+    Sandbox& box = it->second;
+    if (box.pid != pid) continue;
+    // 后起的只是个小程序、原来的游戏进程还在：沙盒还在用，等它也退出。
+    const auto running = std::find_if(box.earlier.rbegin(), box.earlier.rend(), process_alive);
+    if (running != box.earlier.rend()) {
+      box.pid = *running;
+      box.earlier.erase(std::next(running).base());
+      panplay::log_info(box.title_id + " 的进程 " + std::to_string(pid) + " 退出了，之前的进程 " + std::to_string(box.pid) +
+                        " 还在，沙盒里做好的留着");
+      return;
     }
-    clean_up(it->second);
+    if (!box.lib_dir.empty() || box.redirected || !box.data_dir.empty()) {
+      panplay::log_info(box.title_id + " 的进程 " + std::to_string(pid) + " 退出了，卸掉挂进沙盒的东西、撤掉 backport 重定向");
+    }
+    clean_up(box);
     sandboxes.erase(it);
     return;
+  }
+}
+
+// 挂着 /data 的游戏进程没了却没收到退出事件的，照退出处理。
+void check_data_games() {
+  std::vector<int> gone;
+  for (const auto& [name, box] : sandboxes) {
+    if (box.pid != 0 && !box.data_dir.empty() && !process_alive(box.pid)) gone.push_back(box.pid);
+  }
+  for (const int pid : gone) handle_exit(pid);
+}
+
+// 上一个盘游没等游戏退出就没了，/data 还挂在沙盒里：接过来，不然游戏退出时没人卸。
+void adopt_leftovers(int kq, const std::set<std::string>& names) {
+  if (backport_redirector() != "panplay") return;
+  for (const std::string& name : names) {
+    const std::string title_id = sandbox_title(name);
+    if (title_id.empty()) continue;
+    const std::string dir = data_mount_point(name);
+    const MountTop top = mount_top(dir);
+    if (top.type != "nullfs" || top.from != kDataDir) continue;
+    Sandbox box;
+    box.name = name;
+    box.title_id = title_id;
+    box.seen = Clock::now();
+    box.fakelib_settled = true;
+    box.data_wanted = true;
+    // 盘游管沙盒时，这里的 /data 只会是上次建的目录；rmdir 只删得掉空的。
+    box.data_made = true;
+    hold_data(box, dir, top.from);
+    const int pid = find_process_if([&](int candidate) { return title_of(candidate) == title_id; });
+    if (pid <= 0) {
+      panplay::log_info(title_id + " 已经退出，沙盒里还挂着上次的 /data，卸掉");
+      clean_up(box);
+      continue;
+    }
+    panplay::log_info(title_id + " 正在运行（进程 " + std::to_string(pid) + "），沙盒里的 /data 是上次挂的，接着管");
+    attach(kq, box, pid);
+    sandboxes[name] = std::move(box);
   }
 }
 
@@ -578,6 +833,7 @@ void retry_execs(int kq) {
 
 void watch_loop(int kq, int syscore, bool sandbox_watched) {
   std::set<std::string> known = list_sandboxes();
+  adopt_leftovers(kq, known);
   for (;;) {
     std::optional<Clock::duration> wait;
     const auto consider = [&](Clock::duration interval) {
@@ -587,8 +843,13 @@ void watch_loop(int kq, int syscore, bool sandbox_watched) {
     if (!pending_execs.empty()) consider(kAppInfoRetry);
     for (const auto& [name, box] : sandboxes) {
       if (box.pid == 0 && !box.settled()) consider(kSettlePoll);
+      if (!box.data_dir.empty()) consider(kAliveCheck);
     }
-    if (!pending_unmounts.empty() || !pending_releases.empty()) consider(kUnmountRetry);
+    for (const PendingUnmount& pending : pending_unmounts) {
+      consider(pending.stuck ? Clock::duration(kStuckRetry)
+                             : Clock::duration(pending.kind == MountKind::data ? kDataUnmountRetry : kUnmountRetry));
+    }
+    if (!pending_releases.empty()) consider(kUnmountRetry);
     timespec timeout{};
     if (wait) {
       const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(*wait).count();
@@ -602,6 +863,13 @@ void watch_loop(int kq, int syscore, bool sandbox_watched) {
       return;
     }
     const auto seen = Clock::now();
+    // 已经在管的游戏先收拾：看新沙盒最多要等 kReadyWait，不能让挂着的 /data 等那么久。
+    for (int i = 0; i < count; ++i) {
+      if (events[i].filter == EVFILT_PROC && (events[i].fflags & NOTE_EXIT) != 0 &&
+          games.count(static_cast<int>(events[i].ident)) != 0) {
+        handle_exit(static_cast<int>(events[i].ident));
+      }
+    }
     // 沙盒出现在前、进程执行在后，同一批里先看沙盒。
     bool sandbox_changed = !sandbox_watched;
     for (int i = 0; i < count; ++i) sandbox_changed = sandbox_changed || events[i].filter == EVFILT_VNODE;
@@ -617,6 +885,7 @@ void watch_loop(int kq, int syscore, bool sandbox_watched) {
       if ((events[i].fflags & NOTE_EXIT) != 0) handle_exit(pid);
     }
     if (!pending_execs.empty()) retry_execs(kq);
+    check_data_games();
     poll_sandboxes();
     if (!pending_unmounts.empty()) retry_unmounts();
     if (!pending_releases.empty()) retry_releases();
@@ -624,6 +893,11 @@ void watch_loop(int kq, int syscore, bool sandbox_watched) {
 }
 
 }  // namespace
+
+std::string game_using_data() {
+  std::lock_guard<std::mutex> lock(data_mounts_mu);
+  return data_mounts.empty() ? "" : data_mounts.begin()->second;
+}
 
 void start_game_watch() {
   for (const char* lib : {"libkernel_sys.sprx", "libkernel.sprx"}) {
@@ -633,12 +907,12 @@ void start_game_watch() {
     if (get_app_info != nullptr) break;
   }
   if (get_app_info == nullptr) {
-    panplay::log_warn("找不到 sceKernelGetAppInfo，不监视游戏启动，backport 挂不上");
+    panplay::log_warn("找不到 sceKernelGetAppInfo，不监视游戏启动，backport、/data 挂不上");
     return;
   }
   const int syscore = find_process({"SceSysCore.elf"});
   if (syscore <= 0) {
-    panplay::log_warn("找不到 SceSysCore.elf，不监视游戏启动，backport 挂不上");
+    panplay::log_warn("找不到 SceSysCore.elf，不监视游戏启动，backport、/data 挂不上");
     return;
   }
   const int kq = kqueue();

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <functional>
 #include <initializer_list>
 #include <string>
 
@@ -50,6 +51,9 @@ bool console_app_installed(const std::string& title_id);
 
 // 按线程名找进程，返回第一个对上的进程号，找不到时为 -1。
 int find_process(std::initializer_list<const char*> thread_names);
+
+// 逐个看主机上的进程，返回第一个 match(进程号) 为真的进程号，没有时为 -1。
+int find_process_if(const std::function<bool(int)>& match);
 
 // Kraken Mount 在运行：线程名对得上，或者本机 10101 端口回的版本里带 kraken_mount_version。结果记 5 秒。
 bool kraken_running();

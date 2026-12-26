@@ -30,6 +30,8 @@
 
 游戏的 backport 带了 `fakelib`（新固件的系统库）时，游戏启动时盘游会把它叠到游戏的系统库目录上，不用另外开 BackPork；BackPork、ShadowMountPlus 或 Kraken Mount 开着时交给它们。游戏在主机桌面上启动，最近一次启动出了问题时（backport 库没挂上、游戏启动后很快就退出了），盘游的详情页会说一句。
 
+移植和自制游戏（比如 Luigi's Mansion 3 的移植版）常把配置和存档写在 `/data` 下面，沙盒里没有它就一启动就退出。盘游会在它们启动时把 `/data` 挂进去、退出后卸掉（见 [ADR 0017](docs/adr/0017-data-in-sandbox.md)），所以玩这类游戏时盘游要一直开着，更新盘游前先关掉游戏。它们能读写整个 `/data`，只装信得过的；存档留在 `/data` 里，删除游戏时不会删。
+
 ### 跑在 Windows 电脑上
 
 PS5 上要开着 FTP 服务，建议用 [zftpd](https://github.com/seregonwar/zftpd)，盘游对它的断点续传做了专门适配。

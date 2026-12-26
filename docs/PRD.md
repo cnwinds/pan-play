@@ -196,6 +196,7 @@ flowchart TD
 
 - 场景：带 backport 库。给定游戏目录里有 `fakelib`（或 `fakelib2`）。当游戏在主机桌面上启动。则盘游把它叠到游戏沙盒的系统库目录上，游戏退出后卸掉；其中的 `libkernel.sprx` 改名不叠。尽量在游戏沙盒刚建好、游戏进程还没起来时就叠好。ShadowMountPlus、Kraken Mount 或 BackPork 在运行时交给它们，详情页说明由谁挂（ADR 0008、0015）。
 - 场景：主机装好的游戏带 backport。给定 `/data/homebrew/backports/<Title ID>` 里有 backport（比如 fPKG 装的游戏）。当游戏在主机桌面上启动。则盘游把里面的散文件重定向进游戏的 `/app0`、把它的 `fakelib` 叠上去，游戏退出后撤掉；ShadowMountPlus 或 Kraken Mount 在运行时交给它们。放不进去时详情页说「backport 文件没放进游戏：…」（ADR 0015）。
+- 场景：移植和自制游戏要用 `/data`。给定游戏的 `param.json` 里 SDK 版本和要求的固件版本都是 0（比如 Luigi's Mansion 3 的移植版）。当游戏在主机桌面上启动。则盘游在游戏进程起来之前把主机的 `/data` 挂进它的沙盒，游戏退出后马上卸掉；正式游戏不挂。ShadowMountPlus 或 Kraken Mount 在运行时交给它们。没挂上时详情页说「/data 没挂进游戏：…」；还挂着时不能退出盘游，提示先关掉游戏（ADR 0017）。
 - 场景：启动经过。则最近一次启动出了问题时（backport 库没挂上、游戏启动后很快就退出，多半是崩溃）详情页说一句，正常时不显示；每次启动日志里都记一行。
 
 **装自制程序**

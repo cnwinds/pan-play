@@ -1055,6 +1055,7 @@ function launchSummary(info) {
   const problems = [];
   if (report.fakelib_error) problems.push(`backport 库没挂上：${report.fakelib_error}`);
   if (report.redirect_error) problems.push(`backport 文件没放进游戏：${report.redirect_error}`);
+  if (report.data_error) problems.push(`/data 没挂进游戏：${report.data_error}`);
   const lib = problems.join("；");
   if (report.exited_at) {
     const ran = Math.max(1, Math.round((report.exited_at - report.at) / 1000));

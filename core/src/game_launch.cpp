@@ -52,7 +52,19 @@ std::string plan_redirects_in(const fs::path& from_dir, const fs::path& to_dir, 
   return "";
 }
 
+// "0x0000000000000000" 这种写法的 0。
+bool zero_version(const std::string& text) {
+  if (text.size() < 3 || text.compare(0, 2, "0x") != 0) return false;
+  return text.find_first_not_of('0', 2) == std::string::npos;
+}
+
 }  // namespace
+
+bool homebrew_param(const std::string& param_json) {
+  std::string error;
+  const Json json = Json::parse(param_json, &error);
+  return error.empty() && zero_version(json.str("sdkVersion")) && zero_version(json.str("requiredSystemSoftwareVersion"));
+}
 
 std::string pick_fakelib(const fs::path& game_dir) {
   std::error_code ec;
@@ -139,6 +151,7 @@ void LaunchTracker::exec(const std::string& title_id, std::int64_t pid, std::int
       report.mount_ms = -1;
       report.redirects = -1;
       report.redirect_error.clear();
+      report.data_error.clear();
       return;
     }
   }
@@ -175,6 +188,11 @@ void LaunchTracker::redirected(std::int64_t pid, std::int64_t count, const std::
   report->redirect_error = error;
 }
 
+void LaunchTracker::data_failed(std::int64_t pid, const std::string& error) {
+  std::lock_guard<std::mutex> lock(mu_);
+  if (LaunchReport* report = by_pid(pid); report != nullptr) report->data_error = error;
+}
+
 void LaunchTracker::exited(std::int64_t pid, std::int64_t now_ms) {
   std::lock_guard<std::mutex> lock(mu_);
   if (LaunchReport* report = by_pid(pid); report != nullptr && report->exited_at == 0) report->exited_at = now_ms;
@@ -197,7 +215,8 @@ std::string launch_report_json(const LaunchReport& report) {
          ",\"fakelib\":\"" + json_escape(report.fakelib) + "\",\"fakelib_by\":\"" + json_escape(report.fakelib_by) +
          "\",\"fakelib_error\":\"" + json_escape(report.fakelib_error) + "\",\"mount_ms\":" +
          std::to_string(report.mount_ms) + ",\"redirects\":" + std::to_string(report.redirects) +
-         ",\"redirect_error\":\"" + json_escape(report.redirect_error) + "\",\"exited_at\":" +
+         ",\"redirect_error\":\"" + json_escape(report.redirect_error) + "\",\"data_error\":\"" +
+         json_escape(report.data_error) + "\",\"exited_at\":" +
          std::to_string(report.exited_at) + "}";
 }
 

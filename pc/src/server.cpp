@@ -31,6 +31,7 @@
 
 #if defined(PANPLAY_PS5)
 #include "ps5_appinst.hpp"
+#include "ps5_game_watch.hpp"
 #include "ps5_notify.hpp"
 #include "ps5_titles.hpp"
 #endif
@@ -2714,6 +2715,12 @@ void handle_client(SOCKET client, bool local_peer) {
   // 正在装的游戏停下后回到队首，下次启动接着装。
   // 停好以后仍用 _Exit：走正常退出时，系统库在析构全局对象时抛 resource deadlock would occur 并中止进程。
   if (method == "POST" && target == "/api/quit") {
+#if defined(PANPLAY_PS5)
+    if (const std::string id = game_using_data(); !id.empty()) {
+      reply_json(client, 409, json_error("游戏 " + id + " 正在运行，盘游要等它退出后收拾它的沙盒，先关掉游戏再退出盘游"));
+      return;
+    }
+#endif
     reply_json(client, 200, "{}");
     std::thread([] {
       std::this_thread::sleep_for(std::chrono::milliseconds(300));

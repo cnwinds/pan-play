@@ -30,6 +30,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <initializer_list>
 #include <iterator>
 #include <mutex>
@@ -719,7 +720,10 @@ bool console_title_running(const std::string& game_dir) {
   return running_app_title_id() == id;
 }
 
-int find_process(std::initializer_list<const char*> thread_names) {
+namespace {
+
+// 逐个看主机上的进程（进程号、线程名），返回第一个 match 为真的进程号，没有、列不出时为 -1。
+int match_process(const std::function<bool(int, const std::string&)>& match) {
   int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_PROC, 0};
   std::vector<std::uint8_t> buffer;
   std::size_t size = 0;
@@ -739,16 +743,24 @@ int find_process(std::initializer_list<const char*> thread_names) {
     if (struct_size <= static_cast<int>(kKinfoThreadNameOffset) || at + static_cast<std::size_t>(struct_size) > size) break;
     const char* name = reinterpret_cast<const char*>(buffer.data() + at + kKinfoThreadNameOffset);
     const std::string thread(name, strnlen(name, static_cast<std::size_t>(struct_size) - kKinfoThreadNameOffset));
-    for (const char* wanted : thread_names) {
-      if (thread == wanted) {
-        int pid = -1;
-        std::memcpy(&pid, buffer.data() + at + kKinfoPidOffset, sizeof(pid));
-        return pid;
-      }
-    }
+    int pid = -1;
+    std::memcpy(&pid, buffer.data() + at + kKinfoPidOffset, sizeof(pid));
+    if (match(pid, thread)) return pid;
     at += static_cast<std::size_t>(struct_size);
   }
   return -1;
+}
+
+}  // namespace
+
+int find_process(std::initializer_list<const char*> thread_names) {
+  return match_process([&](int, const std::string& thread) {
+    return std::any_of(thread_names.begin(), thread_names.end(), [&](const char* wanted) { return thread == wanted; });
+  });
+}
+
+int find_process_if(const std::function<bool(int)>& match) {
+  return match_process([&](int pid, const std::string&) { return match(pid); });
 }
 
 bool shadowmount_running() { return find_process({"shadowmountplus.elf", "shadowmount.elf"}) > 0; }

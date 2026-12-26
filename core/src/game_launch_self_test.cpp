@@ -115,6 +115,21 @@ int check_redirect_plan(const fs::path& root) {
   return 0;
 }
 
+int check_homebrew_param() {
+  const auto param = [](const std::string& sdk, const std::string& required) {
+    return "{\"titleId\":\"PPSA01234\",\"requiredSystemSoftwareVersion\":\"" + required + "\",\"sdkVersion\":\"" + sdk + "\"}";
+  };
+  const std::string zero = "0x0000000000000000";
+  if (!homebrew_param(param(zero, zero))) return fail("两个版本都是 0 的是移植、自制游戏");
+  if (homebrew_param(param("0x1200000000000000", "0x1200000000000000"))) return fail("正式游戏不该算移植游戏");
+  if (homebrew_param(param("0x0100000000000000", "0x0720000000000000"))) return fail("降级过 SDK 版本的正式游戏不该算");
+  if (homebrew_param(param(zero, "0x0403000000000000"))) return fail("只有 SDK 版本是 0 的不该算");
+  if (homebrew_param(param("", "")) || homebrew_param(param("0x", zero))) return fail("没写版本的不该算");
+  if (homebrew_param("{\"sdkVersion\":\"" + zero + "\"}")) return fail("缺一个版本的不该算");
+  if (homebrew_param("") || homebrew_param("{坏的")) return fail("读不懂的 param.json 不该算");
+  return 0;
+}
+
 int check_tracker() {
   LaunchTracker tracker;
   if (tracker.last("PPSA01234")) return fail("还没启动过时不该有记录");
@@ -165,6 +180,15 @@ int check_tracker() {
   if (!report || report->redirects != -1) return fail("新进程的重定向结果要重新报");
   tracker.redirected(91, 3, "ioctl: Operation not permitted");
   if (tracker.last("PPSA01234")->redirects != -1) return fail("重定向失败时不该有条数");
+
+  tracker.data_failed(91, "nmount: Operation not permitted");
+  report = tracker.last("PPSA01234");
+  if (!report || launch_report_json(*report).find("\"data_error\":\"nmount: Operation not permitted\"") == std::string::npos) {
+    return fail("/data 没挂上的原因没记上");
+  }
+  tracker.exited(91, 303000);
+  tracker.exec("PPSA01234", 92, 304000);
+  if (!tracker.last("PPSA01234")->data_error.empty()) return fail("新进程的 /data 结果要重新报");
   return 0;
 }
 
@@ -178,6 +202,7 @@ int run_game_launch_self_test() {
   if (!result) result = check_sandbox(root);
   if (!result) result = check_backport_dir(root);
   if (!result) result = check_redirect_plan(root);
+  if (!result) result = check_homebrew_param();
   if (!result) result = check_tracker();
   fs::remove_all(root, ec);
   return result;

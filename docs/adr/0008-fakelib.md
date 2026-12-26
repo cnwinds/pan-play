@@ -40,7 +40,7 @@
 ## 不做
 
 - 注入 ShellCore 在沙盒建好时预先挂载。（2026-12-01 起改用监视沙盒目录预先挂载，仍然不注入，见 0015。）
-- ShadowMountPlus 的全局 fakelib、往沙盒里挂 `/data` 和 U 盘、补系统库（emulators）。
+- ShadowMountPlus 的全局 fakelib、~~往沙盒里挂 `/data` 和 U 盘~~、补系统库（emulators）。→ 2026-12-26 起给移植和自制游戏挂 `/data`，U 盘仍然不挂，见 [0017](0017-data-in-sandbox.md)。
 - 读内核日志分析崩溃原因。
 - 在盘游里启动游戏。试过照 websrv 调 `sceSystemServiceLaunchApp`，要先关掉正在运行的游戏和主机浏览器（浏览器是盖在全屏应用上面的小应用，不关掉游戏起来了还被挡着），代价和风险都不值得；游戏一律在主机桌面上启动。
 

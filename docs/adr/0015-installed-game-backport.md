@@ -56,7 +56,7 @@ fPKG 装好后（[0014](0014-fpkg-install.md)），backport 文件放在 `/data/
 
 - 注入 ShellCore（仍然不做，同 0008）。监视沙盒目录加上每毫秒看一次，Kraken Mount 实际能赶上。
 - 往盘游注册的游戏的 `/app0` 里重定向：它们的游戏目录可以直接写，backport 照 0007、0012 叠进游戏目录。
-- ShadowMountPlus 的全局 fakelib、往沙盒里挂 `/data` 和 U 盘、补系统库（emulators）。
+- ShadowMountPlus 的全局 fakelib、~~往沙盒里挂 `/data` 和 U 盘~~、补系统库（emulators）。→ 2026-12-26 起给移植和自制游戏挂 `/data`，U 盘仍然不挂，见 [0017](0017-data-in-sandbox.md)。
 
 ## 影响
 
