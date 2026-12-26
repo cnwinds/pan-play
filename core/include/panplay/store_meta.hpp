@@ -75,11 +75,15 @@ class StoreMetaCache {
   void start();
   StoreMetaState lookup(std::int64_t concept_id, StoreMeta* out);
   void refresh(std::int64_t concept_id);
+  // 页面正在等这张封面：还没排上的插到队头先抓，和盘架一样让看得见的游戏先出图。
+  void request_cover(std::int64_t concept_id);
   std::filesystem::path cover_file(std::int64_t concept_id) const;
   bool run_once();
 
  private:
   void enqueue_locked(std::int64_t concept_id);
+  void prioritize_locked(std::int64_t concept_id);
+  bool has_ready_locked() const;
   void process(std::int64_t concept_id);
   void throttle();
   void load();
@@ -89,7 +93,9 @@ class StoreMetaCache {
   std::filesystem::path dir_;
   HttpFetch fetch_;
   int min_interval_ms_;
-  std::chrono::steady_clock::time_point last_request_{};
+  // 每个抓取线程各自记上次请求的时刻，几个线程同时抓也各自隔开 min_interval_ms。
+  std::mutex throttle_mu_;
+  std::map<std::thread::id, std::chrono::steady_clock::time_point> last_request_;
 
   mutable std::mutex mu_;
   std::condition_variable cv_;
@@ -101,7 +107,7 @@ class StoreMetaCache {
   std::set<std::int64_t> forced_;
   std::set<std::int64_t> forced_running_;
   bool stop_ = false;
-  std::thread worker_;
+  std::vector<std::thread> workers_;
 };
 
 int run_store_meta_self_test();

@@ -26,6 +26,8 @@ constexpr std::int64_t kMissingTtlSeconds = 7LL * 24 * 3600;
 constexpr auto kOfflineRetry = std::chrono::minutes(2);
 // 概念页一次要读几百 KB，装游戏时网络挤，连接中途断掉很常见；断了隔一会儿重连，不算商店连不上。
 constexpr int kPageAttempts = 3;
+// 和盘架一样同时抓 3 款：一款要抓页面和封面两次请求，单线程排一整个游戏库要半个多小时。
+constexpr int kWorkers = 3;
 
 std::int64_t unix_now() {
   return std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count();
@@ -518,13 +520,15 @@ StoreMetaCache::~StoreMetaCache() {
     stop_ = true;
   }
   cv_.notify_all();
-  if (worker_.joinable()) worker_.join();
+  for (std::thread& worker : workers_) {
+    if (worker.joinable()) worker.join();
+  }
 }
 
 void StoreMetaCache::start() {
   std::lock_guard<std::mutex> lock(mu_);
-  if (worker_.joinable()) return;
-  worker_ = std::thread([this] { worker_loop(); });
+  if (!workers_.empty()) return;
+  for (int i = 0; i < kWorkers; ++i) workers_.emplace_back([this] { worker_loop(); });
 }
 
 std::filesystem::path StoreMetaCache::cover_file(std::int64_t concept_id) const {
@@ -563,25 +567,56 @@ void StoreMetaCache::refresh(std::int64_t concept_id) {
   retry_after_.erase(concept_id);
   forced_.insert(concept_id);
   // 用户点的刷新插到最前面，不用等游戏库里排着的其他游戏。
-  if (queued_.count(concept_id) != 0) queue_.erase(std::remove(queue_.begin(), queue_.end(), concept_id), queue_.end());
-  queued_.insert(concept_id);
-  queue_.push_front(concept_id);
-  cv_.notify_one();
+  prioritize_locked(concept_id);
+}
+
+void StoreMetaCache::request_cover(std::int64_t concept_id) {
+  if (concept_id <= 0) return;
+  std::lock_guard<std::mutex> lock(mu_);
+  const auto retry = retry_after_.find(concept_id);
+  if (retry != retry_after_.end() && std::chrono::steady_clock::now() < retry->second) return;
+  const auto it = entries_.find(concept_id);
+  if (it != entries_.end()) {
+    const StoreMeta& meta = it->second;
+    // 商店没收录，或者商店页本来就没有封面图，没什么可抓的。
+    if (!meta.found || (!meta.has_cover && meta.cover_url.empty())) return;
+    const bool fresh = unix_now() - meta.fetched_at <= kFoundTtlSeconds;
+    if (meta.has_cover && fresh && std::filesystem::exists(cover_file(concept_id))) return;
+  }
+  if (in_flight_.count(concept_id) != 0) return;
+  prioritize_locked(concept_id);
 }
 
 void StoreMetaCache::enqueue_locked(std::int64_t concept_id) {
   if (!queued_.insert(concept_id).second) return;
   queue_.push_back(concept_id);
-  cv_.notify_one();
+  cv_.notify_all();
+}
+
+void StoreMetaCache::prioritize_locked(std::int64_t concept_id) {
+  if (queued_.count(concept_id) != 0) {
+    const auto pos = std::find(queue_.begin(), queue_.end(), concept_id);
+    if (pos != queue_.end()) queue_.erase(pos);
+  }
+  queued_.insert(concept_id);
+  queue_.push_front(concept_id);
+  cv_.notify_all();
+}
+
+bool StoreMetaCache::has_ready_locked() const {
+  return std::any_of(queue_.begin(), queue_.end(), [this](std::int64_t id) { return in_flight_.count(id) == 0; });
 }
 
 bool StoreMetaCache::run_once() {
   std::int64_t concept_id = 0;
   {
     std::lock_guard<std::mutex> lock(mu_);
-    if (queue_.empty()) return false;
-    concept_id = queue_.front();
-    queue_.pop_front();
+    // 抓取中途点了刷新时，同一款会再排一次；它还在抓时先让别的线程抓别的，等这次抓完再抓一遍。
+    const auto it =
+        std::find_if(queue_.begin(), queue_.end(), [this](std::int64_t id) { return in_flight_.count(id) == 0; });
+    if (it == queue_.end()) return false;
+    concept_id = *it;
+    queue_.erase(it);
     queued_.erase(concept_id);
     in_flight_.insert(concept_id);
   }
@@ -593,7 +628,7 @@ void StoreMetaCache::worker_loop() {
   for (;;) {
     {
       std::unique_lock<std::mutex> lock(mu_);
-      cv_.wait(lock, [this] { return stop_ || !queue_.empty(); });
+      cv_.wait(lock, [this] { return stop_ || has_ready_locked(); });
       if (stop_) return;
     }
     run_once();
@@ -601,10 +636,21 @@ void StoreMetaCache::worker_loop() {
 }
 
 void StoreMetaCache::throttle() {
-  const auto next = last_request_ + std::chrono::milliseconds(min_interval_ms_);
+  const auto interval = std::chrono::milliseconds(min_interval_ms_);
+  const auto id = std::this_thread::get_id();
+  std::chrono::steady_clock::time_point next{};
+  {
+    std::lock_guard<std::mutex> lock(throttle_mu_);
+    const auto it = last_request_.find(id);
+    if (it != last_request_.end()) next = it->second + interval;
+  }
+  if (interval.count() > 0) {
+    const auto now = std::chrono::steady_clock::now();
+    if (now < next) std::this_thread::sleep_for(next - now);
+  }
   const auto now = std::chrono::steady_clock::now();
-  if (now < next) std::this_thread::sleep_for(next - now);
-  last_request_ = std::chrono::steady_clock::now();
+  std::lock_guard<std::mutex> lock(throttle_mu_);
+  last_request_[id] = now;
 }
 
 void StoreMetaCache::process(std::int64_t concept_id) {
@@ -636,10 +682,13 @@ void StoreMetaCache::process(std::int64_t concept_id) {
     if (!fetch_store_meta(concept_id, fetch_, &meta, &error, [this] { throttle(); },
                           std::chrono::milliseconds(min_interval_ms_ * 3))) {
       log_warn("商店资料 " + std::to_string(concept_id) + " 暂时取不到: " + error);
-      std::lock_guard<std::mutex> lock(mu_);
-      retry_after_[concept_id] = std::chrono::steady_clock::now() + kOfflineRetry;
-      in_flight_.erase(concept_id);
-      forced_running_.erase(concept_id);
+      {
+        std::lock_guard<std::mutex> lock(mu_);
+        retry_after_[concept_id] = std::chrono::steady_clock::now() + kOfflineRetry;
+        in_flight_.erase(concept_id);
+        forced_running_.erase(concept_id);
+      }
+      cv_.notify_all();
       return;
     }
     if (upgrade && !meta.found) {
@@ -674,13 +723,16 @@ void StoreMetaCache::process(std::int64_t concept_id) {
   PANPLAY_DEBUG("商店资料：" + std::to_string(concept_id) + (meta.found ? " 已更新" : " 商店没有收录") +
                 (meta.has_cover ? "，有封面" : "，无封面"));
 
-  std::lock_guard<std::mutex> lock(mu_);
-  entries_[concept_id] = meta;
-  if (cover_offline) retry_after_[concept_id] = std::chrono::steady_clock::now() + kOfflineRetry;
-  else retry_after_.erase(concept_id);
-  in_flight_.erase(concept_id);
-  forced_running_.erase(concept_id);
-  save_locked();
+  {
+    std::lock_guard<std::mutex> lock(mu_);
+    entries_[concept_id] = meta;
+    if (cover_offline) retry_after_[concept_id] = std::chrono::steady_clock::now() + kOfflineRetry;
+    else retry_after_.erase(concept_id);
+    in_flight_.erase(concept_id);
+    forced_running_.erase(concept_id);
+    save_locked();
+  }
+  cv_.notify_all();
 }
 
 void StoreMetaCache::load() {

@@ -612,6 +612,9 @@ std::string game_meta_fields(const std::string& name, const std::string& title_i
   std::string cover_url;
   // 封面从 AVIF、WebP 换成 JPEG 时抓取时间不变，加上 jpg 让浏览器别用缓存的旧图。
   if (meta.has_cover) cover_url = "/api/cover/" + std::to_string(concept_id) + "?v=" + std::to_string(meta.fetched_at) + "jpg";
+  // 资料还在后台抓、或者封面还没下完时也给本地地址：页面来取会把它排到队头先下，下好轮询换成上面带版本号的地址。
+  // 和盘架一样，只有商店明确没收录（meta_state 为 missing）才退回资料库和帖子里的封面。
+  else if (concept_id > 0 && meta_state == "pending") cover_url = "/api/cover/" + std::to_string(concept_id) + "?v=0";
   else if (match.found && !match.entry.cover_url.empty()) cover_url = match.entry.cover_url;
   // 帖子封面在外面的图床上，PS5 的浏览器打不开，由盘游下载后再给页面。
   else if (site_info && !shelf->info.cover.empty()) cover_url = "/api/site-cover/" + title_id + "?v=" + site_cover_key(shelf->info.cover);
@@ -2592,9 +2595,12 @@ void handle_client(SOCKET client, bool local_peer) {
   if (method == "GET" && target.rfind("/api/cover/", 0) == 0) {
     const std::string id = target.substr(11, target.find('?') == std::string::npos ? std::string::npos : target.find('?') - 11);
     const bool digits = !id.empty() && id.size() < 19 && std::all_of(id.begin(), id.end(), [](unsigned char c) { return std::isdigit(c); });
-    const std::string bytes = digits && store_meta != nullptr ? read_file(store_meta->cover_file(std::stoll(id))) : "";
+    const std::int64_t concept_id = digits ? std::stoll(id) : 0;
+    const std::string bytes = concept_id > 0 && store_meta != nullptr ? read_file(store_meta->cover_file(concept_id)) : "";
     if (bytes.empty()) {
-      reply_json(client, 404, json_error("没有这张封面"));
+      // 和盘架一样：页面来要封面就先把它排到队头去下，这次先回 404，下好后页面轮询会换成新地址。
+      if (concept_id > 0 && store_meta != nullptr) store_meta->request_cover(concept_id);
+      reply(client, 404, "application/json; charset=utf-8", json_error("没有这张封面"), "Cache-Control: no-store\r\n");
       return;
     }
     reply(client, 200, image_type(bytes), bytes, "Cache-Control: max-age=86400\r\n");

@@ -1,12 +1,15 @@
 #include "panplay/store_meta.hpp"
 
 #include <chrono>
+#include <condition_variable>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <iterator>
 #include <map>
+#include <mutex>
+#include <thread>
 #include <vector>
 
 #include <zlib.h>
@@ -364,6 +367,147 @@ int check_page_transfer() {
   return 0;
 }
 
+// 页面来要还没下好的封面时插到队头先抓；商店没收录或正在退避时不白跑。
+int check_request_cover() {
+  const std::filesystem::path dir =
+      std::filesystem::temp_directory_path() / ("panplay-store-meta-priority-" + std::to_string(std::rand()));
+  std::filesystem::remove_all(dir);
+
+  const std::string jpeg("\xFF\xD8\xFF\xE0jpeg", 8);
+  std::map<std::string, HttpResponse> routes;
+  routes["https://store.playstation.com/zh-hans-hk/concept/20"] = {200, sample_page(20, "先排的", "https://img.test/20.png"), ""};
+  routes["https://store.playstation.com/zh-hans-hk/concept/21"] = {200, sample_page(21, "插队的", "https://img.test/21.png"), ""};
+  routes["https://store.playstation.com/zh-hans-hk/concept/22"] = {403, "", ""};
+  for (const char* locale : {"zh-hans-hk", "zh-hant-hk", "en-us"}) {
+    routes[std::string("https://store.playstation.com/") + locale + "/concept/23"] = {200, empty_page(), ""};
+  }
+  routes["https://store.playstation.com/zh-hans-hk/concept/24"] = {200, sample_page(24, "直接要的", "https://img.test/24.png"), ""};
+  routes["https://img.test/20.png?w=440&fmt=jpg"] = {200, jpeg, ""};
+  routes["https://img.test/21.png?w=440&fmt=jpg"] = {200, jpeg, ""};
+  routes["https://img.test/24.png?w=440&fmt=jpg"] = {200, jpeg, ""};
+  std::vector<std::string> requested;
+  const HttpFetch fake = [&](const HttpRequest& request) {
+    requested.push_back(request.url);
+    const auto it = routes.find(request.url);
+    if (it == routes.end()) return HttpResponse{0, "", "unexpected " + request.url};
+    return it->second;
+  };
+
+  int result = 0;
+  StoreMetaCache cache(dir, fake, 0);
+  cache.lookup(20, nullptr);
+  cache.lookup(21, nullptr);
+  cache.request_cover(21);
+  if (!cache.run_once() || requested.empty() || requested[0].find("/concept/21") == std::string::npos) {
+    result = fail("页面在等的封面应插到队头先抓: " + (requested.empty() ? "" : requested[0]));
+  }
+  while (cache.run_once()) {
+  }
+  StoreMeta meta;
+  if (!result && (cache.lookup(21, &meta) != StoreMetaState::ready || !meta.has_cover || meta.name != "插队的")) {
+    result = fail("插队的封面没有下好");
+  }
+  if (!result && (cache.lookup(20, &meta) != StoreMetaState::ready || !meta.has_cover)) {
+    result = fail("先排的封面没有下好");
+  }
+  // 资料还在、只是本机封面文件没了：请求封面只重下封面，不再抓整个商店页。
+  if (!result) {
+    std::error_code ec;
+    std::filesystem::remove(cache.cover_file(21), ec);
+    requested.clear();
+    cache.request_cover(21);
+    if (!cache.run_once() || requested.size() != 1 || requested[0].find("img.test/21.png") == std::string::npos) {
+      result = fail("缺封面时应只重下封面，实际请求 " + std::to_string(requested.size()));
+    } else if (cache.lookup(21, &meta) != StoreMetaState::ready || !meta.has_cover) {
+      result = fail("重下的封面没有落盘");
+    }
+  }
+  // 没查过的 concept 直接来要封面也能抓。
+  if (!result) {
+    requested.clear();
+    cache.request_cover(24);
+    if (!cache.run_once() || cache.lookup(24, &meta) != StoreMetaState::ready || !meta.has_cover) {
+      result = fail("直接请求的封面没有抓");
+    }
+  }
+  // 正在退避（商店拒绝）的、商店明确没收录的，不因为页面要封面就立刻重抓。
+  if (!result) {
+    cache.lookup(22, nullptr);
+    while (cache.run_once()) {
+    }
+    if (cache.lookup(22, nullptr) != StoreMetaState::offline) {
+      result = fail("商店拒绝后应进入退避");
+    } else {
+      requested.clear();
+      cache.request_cover(22);
+      if (cache.run_once() || !requested.empty()) result = fail("退避期间请求封面不应马上重抓");
+    }
+  }
+  if (!result) {
+    cache.lookup(23, nullptr);
+    while (cache.run_once()) {
+    }
+    if (cache.lookup(23, nullptr) != StoreMetaState::missing) {
+      result = fail("三个地区都没有时应记为未收录");
+    } else {
+      requested.clear();
+      cache.request_cover(23);
+      if (cache.run_once() || !requested.empty()) result = fail("商店没收录的不应再去抓封面");
+    }
+  }
+  std::error_code ec;
+  std::filesystem::remove_all(dir, ec);
+  return result;
+}
+
+// 后台同时抓多款：和盘架一样几个线程一起抓，不然整个游戏库要排很久。
+int check_workers() {
+  const std::filesystem::path dir =
+      std::filesystem::temp_directory_path() / ("panplay-store-meta-workers-" + std::to_string(std::rand()));
+  std::filesystem::remove_all(dir);
+
+  const std::string jpeg("\xFF\xD8\xFF\xE0jpeg", 8);
+  std::mutex gate_mu;
+  std::condition_variable gate_cv;
+  int arrived = 0;
+  const HttpFetch fake = [&](const HttpRequest& request) {
+    const bool first = request.url.find("/concept/30") != std::string::npos;
+    const bool second = request.url.find("/concept/31") != std::string::npos;
+    if (first || second) {
+      std::unique_lock<std::mutex> lock(gate_mu);
+      ++arrived;
+      gate_cv.notify_all();
+      // 只有一个线程时等满 5 秒超时，后面的检查会发现没同时抓。
+      gate_cv.wait_for(lock, std::chrono::seconds(5), [&] { return arrived >= 2; });
+      return HttpResponse{200, sample_page(first ? 30 : 31, first ? "并发甲" : "并发乙",
+                                           first ? "https://img.test/30.png" : "https://img.test/31.png"),
+                          ""};
+    }
+    if (request.url.find("img.test/") != std::string::npos) return HttpResponse{200, jpeg, ""};
+    return HttpResponse{0, "", "unexpected " + request.url};
+  };
+
+  int result = 0;
+  {
+    StoreMetaCache cache(dir, fake, 0);
+    cache.lookup(30, nullptr);
+    cache.lookup(31, nullptr);
+    cache.start();
+    StoreMeta a;
+    StoreMeta b;
+    bool ready = false;
+    for (int i = 0; i < 300 && !ready; ++i) {
+      ready = cache.lookup(30, &a) == StoreMetaState::ready && a.name == "并发甲" && a.has_cover &&
+              cache.lookup(31, &b) == StoreMetaState::ready && b.name == "并发乙" && b.has_cover;
+      if (!ready) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    if (!ready) result = fail("后台没有同时抓这两款");
+  }
+  std::error_code ec;
+  std::filesystem::remove_all(dir, ec);
+  return result;
+}
+
 }  // namespace
 
 int run_store_meta_self_test() {
@@ -372,7 +516,9 @@ int run_store_meta_self_test() {
   if (const int code = check_page_transfer()) return code;
   if (const int code = check_cache()) return code;
   if (const int code = check_upgrade()) return code;
-  return check_legacy_cover();
+  if (const int code = check_legacy_cover()) return code;
+  if (const int code = check_request_cover()) return code;
+  return check_workers();
 }
 
 }  // namespace panplay
