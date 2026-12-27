@@ -184,6 +184,7 @@ uint GetNumberOfThreads()
     return MaxPoolThreads;
 #ifdef PANPLAY_UNRAR_MAX_THREADS
   // panplay: on the console the unpack threads compete with the system UI.
+  // While a game is running even less are used, see panplay_unpack_threads().
   if (NumCPU>PANPLAY_UNRAR_MAX_THREADS)
     return PANPLAY_UNRAR_MAX_THREADS;
 #endif

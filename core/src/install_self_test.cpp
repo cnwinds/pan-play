@@ -9,6 +9,7 @@
 #include "download_sim.hpp"
 #include "install_clock.hpp"
 #include "install_common.hpp"
+#include "unpack_threads.hpp"
 #include "write_behind.hpp"
 
 #include <zlib.h>
@@ -1200,6 +1201,92 @@ int window_wrap_test() {
     error = local->read_file("/data/homebrew/" + title + "/b.bin", &got, second.size() + 1);
     if (!error.empty() || got != second) return fail(label + "第二个文件内容不对 " + error);
     if (big_memory_in_use() != 0) return fail(label + "装完后字典内存没有还掉");
+    std::filesystem::remove_all(root / "out", ignored);
+  }
+  return 0;
+}
+
+// 开着游戏时解压只用 2 个线程；解到一半开关游戏，线程数跟着变，解出来的内容不能错。
+int unpack_threads_test() {
+  const auto root = std::filesystem::temp_directory_path() / "panplay-unpack-threads-test";
+  std::error_code ignored;
+  std::filesystem::remove_all(root, ignored);
+  std::filesystem::create_directories(root);
+  struct Cleanup {
+    std::filesystem::path path;
+    ~Cleanup() {
+      set_running_game_probe(nullptr);
+      set_unpack_threads_probe_interval_for_test(std::chrono::milliseconds(-1));
+      std::error_code remove_error;
+      std::filesystem::remove_all(path, remove_error);
+    }
+  } cleanup{root};
+
+  std::string game;
+  set_running_game_probe([&game] { return game; });
+  set_unpack_threads_probe_interval_for_test(std::chrono::milliseconds(0));
+  if (unpack_threads(4) != 4) return fail("没开游戏时没有用满解压线程");
+  game = "PPSA00001";
+  if (unpack_threads(4) != 2) return fail("开着游戏时解压线程没有降到 2 个");
+  if (unpack_threads(1) != 1 || unpack_threads(2) != 2) return fail("本来就不超过 2 个解压线程时不该变");
+  game.clear();
+  if (unpack_threads(4) != 4) return fail("关掉游戏后解压线程没有加回来");
+  set_unpack_threads_probe_interval_for_test(std::chrono::milliseconds(-1));
+  if (unpack_threads(4) != 4) return fail("没开游戏时没有用满解压线程（平常的间隔）");
+  game = "PPSA00001";
+  if (unpack_threads(4) != 4) return fail("两秒内又去查了一次有没有开着游戏");
+
+  // 一段随机、一段重复，压缩后仍有十几 MB，要分好几批读。
+  std::vector<std::uint8_t> content;
+  std::uint64_t seed = 0x9E3779B97F4A7C15ull;
+  while (content.size() < (32u << 20)) {
+    seed ^= seed << 13;
+    seed ^= seed >> 7;
+    seed ^= seed << 17;
+    const auto* bytes = reinterpret_cast<const std::uint8_t*>(&seed);
+    content.insert(content.end(), bytes, bytes + 5);
+    content.insert(content.end(), 3, static_cast<std::uint8_t>(content.size() >> 12));
+  }
+  {
+    std::ofstream out(root / "a.bin", std::ios::binary);
+    out.write(reinterpret_cast<const char*>(content.data()), static_cast<std::streamsize>(content.size()));
+  }
+  // 每查一次就开或关一次游戏。
+  std::atomic<int> probes{0};
+  set_running_game_probe([&probes] { return probes++ % 2 == 0 ? std::string("PPSA00001") : std::string(); });
+  set_unpack_threads_probe_interval_for_test(std::chrono::milliseconds(0));
+  FakeDrive drive;
+  for (const bool blake : {false, true}) {
+    const std::string label = blake ? "解到一半开关游戏（BLAKE2）" : "解到一半开关游戏（CRC32）";
+    const std::string title = blake ? "CUSA44444" : "CUSA44443";
+    const auto packs = root / title;
+    std::filesystem::create_directories(packs);
+    // BLAKE2 的用分卷：整个文件的校验只由 UnRAR 做。
+    if (!run_rar(std::string("a -ep -idq -y -ma5 -m3 -md4m ") + (blake ? "-htb -v9m " : "-htc ") +
+                 shell_quoted(packs / "game.rar") + " " + shell_quoted(root / "a.bin"))) {
+      return fail("RAR 没能生成测试解压线程的 RAR");
+    }
+    std::size_t total = 0;
+    for (const auto& entry : std::filesystem::directory_iterator(packs)) {
+      std::ifstream in(entry.path(), std::ios::binary);
+      std::vector<std::uint8_t> packed(std::istreambuf_iterator<char>(in), {});
+      total += packed.size();
+      drive.add("/apps/panplay/Threads " + title + "/" + entry.path().filename().u8string(), std::move(packed));
+    }
+    if (total < (12u << 20)) return fail("测试解压线程的 RAR 太小: " + std::to_string(total));
+    auto local = make_local_sink((root / "out").u8string());
+    InstallRequest request;
+    request.source_dir = "/apps/panplay/Threads " + title;
+    request.dest_prefix = "/data/homebrew";
+    probes = 0;
+    const InstallResult installed = install_game(drive, *local, request);
+    if (installed.status != "installed") return fail(label + "没装好: " + installed.message);
+    if (std::thread::hardware_concurrency() > 2 && probes < 4) {
+      return fail(label + "只问了 " + std::to_string(probes.load()) + " 次有没有开着游戏");
+    }
+    std::vector<std::uint8_t> got;
+    const std::string error = local->read_file("/data/homebrew/" + title + "/a.bin", &got, content.size() + 1);
+    if (!error.empty() || got != content) return fail(label + "内容不对 " + error);
     std::filesystem::remove_all(root / "out", ignored);
   }
   return 0;
@@ -3002,6 +3089,7 @@ int run_install_pipeline_self_test() {
   if (const int code = speed_test_tests()) return code;
   if (const int code = big_memory_test()) return code;
   if (const int code = window_wrap_test()) return code;
+  if (const int code = unpack_threads_test()) return code;
   if (const int code = install_clock_test()) return code;
   if (const int code = game_root_test()) return code;
   if (const int code = package_and_duplicate_test()) return code;

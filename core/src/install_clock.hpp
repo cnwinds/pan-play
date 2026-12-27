@@ -110,6 +110,9 @@ class PhaseScope {
   InstallPhase previous_ = InstallPhase::other;
 };
 
+// 主机上正在运行的游戏的 Title ID（问 set_running_game_probe 设的函数），没有或没设时为空。
+std::string running_game();
+
 // 包一层 sink：写数据记作写入，其余操作（连同新建、关闭文件）记作开关文件。
 std::unique_ptr<InstallSink> timed_sink(InstallSink& inner);
 

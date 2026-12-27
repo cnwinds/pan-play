@@ -99,10 +99,18 @@ void Unpack::Unpack5MT(bool Solid)
     if (ReadSize>0 && DataSize<TooSmallToProcess)
       continue;
 
+    // panplay: on the console we use less threads while a game is running.
+    // It is safe to change their number between read buffers, because
+    // an incomplete block is always moved to the first UnpThreadData item.
+    uint CurThreads=MaxUserThreads;
+#ifdef RARDLL
+    CurThreads=panplay_unpack_threads(MaxUserThreads);
+#endif
+
     while (BlockStart<DataSize && !Done)
     {
       uint BlockNumber=0,BlockNumberMT=0;
-      while (BlockNumber<MaxUserThreads*UNP_BLOCKS_PER_THREAD)
+      while (BlockNumber<CurThreads*UNP_BLOCKS_PER_THREAD)
       {
         UnpackThreadData *CurData=UnpThreadData+BlockNumber;
         LastBlockNum=BlockNumber;
@@ -172,8 +180,8 @@ void Unpack::Unpack5MT(bool Solid)
       UnpackThreadDataList UTDArray[MaxPoolThreads];
       uint UTDArrayPos=0;
 
-      uint MaxBlockPerThread=BlockNumberMT/MaxUserThreads;
-      if (BlockNumberMT%MaxUserThreads!=0)
+      uint MaxBlockPerThread=BlockNumberMT/CurThreads;
+      if (BlockNumberMT%CurThreads!=0)
         MaxBlockPerThread++;
 
       // Decode all normal blocks until the first 'large' if any.

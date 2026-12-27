@@ -98,8 +98,9 @@ endif()
 
 if(PS5)
   set_target_properties(panplay PROPERTIES OUTPUT_NAME panplay.elf)
-  # UnRAR 默认按核数开最多 8 个解压线程，主机上会抢系统界面的 CPU；网盘下载才是瓶颈，2 个够用。
-  target_compile_definitions(panplay PRIVATE PANPLAY_PS5 PANPLAY_UNRAR_MAX_THREADS=2)
+  # UnRAR 默认按核数开最多 8 个解压线程，主机上会抢系统界面的 CPU，所以最多 4 个；开着游戏时只用 2 个
+  # （core/src/unpack_threads.cpp）。只用 2 个时解压最快约 80 MB/s，会拖慢多连接下载（ADR 0001）。
+  target_compile_definitions(panplay PRIVATE PANPLAY_PS5 PANPLAY_UNRAR_MAX_THREADS=4)
   target_link_libraries(panplay PRIVATE SceNotification)
   # 新线程改用 pc/src/ps5_thread.cpp 里的大栈。
   target_link_options(panplay PRIVATE "LINKER:--wrap=pthread_create")

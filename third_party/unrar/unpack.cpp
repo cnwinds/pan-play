@@ -6,6 +6,8 @@ extern "C" bool panplay_window_reuse(void* window, size_t used);
 // panplay: extra bytes to add to a dictionary of this size, 0 if not needed.
 extern "C" size_t panplay_window_slack(unsigned long long window);
 extern "C" void panplay_window_discard(void* window, size_t offset, size_t bytes);
+// panplay: core/src/unpack_threads.cpp. Threads to use now, from 1 to 'most'.
+extern "C" unsigned panplay_unpack_threads(unsigned most);
 #endif
 
 #include "coder.cpp"

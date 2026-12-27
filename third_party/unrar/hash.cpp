@@ -1,5 +1,13 @@
 #include "rar.hpp"
 
+#if defined(RAR_SMP) && defined(RARDLL)
+// panplay: core/src/unpack_threads.cpp. Threads to use now, from 1 to 'most'.
+extern "C" unsigned panplay_unpack_threads(unsigned most);
+#define CUR_HASH_THREADS(Most) panplay_unpack_threads(Most)
+#else
+#define CUR_HASH_THREADS(Most) (Most)
+#endif
+
 void HashValue::Init(HASH_TYPE Type)
 {
   HashValue::Type=Type;
@@ -102,7 +110,7 @@ void DataHash::Update(const void *Data,size_t DataSize)
     if (MaxThreads>1 && ThPool==nullptr)
       ThPool=new ThreadPool(HASH_POOL_THREADS);
     blake2ctx->ThPool=ThPool;
-    blake2ctx->MaxThreads=MaxThreads;
+    blake2ctx->MaxThreads=CUR_HASH_THREADS(MaxThreads);
 #endif
     blake2sp_update( blake2ctx, (byte *)Data, DataSize);
   }
@@ -141,7 +149,7 @@ void DataHash::UpdateCRC32MT(const void *Data,size_t DataSize)
   if (ThPool==nullptr)
     ThPool=new ThreadPool(HASH_POOL_THREADS);
 
-  size_t Threads=MaxThreads;
+  size_t Threads=CUR_HASH_THREADS(MaxThreads);
   size_t BlockSize=DataSize/Threads;
   if (BlockSize<MinBlock)
   {

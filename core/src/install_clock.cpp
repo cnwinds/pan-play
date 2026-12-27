@@ -90,15 +90,6 @@ double thread_cpu_seconds() {
 std::mutex game_probe_mu;
 std::function<std::string()> game_probe;
 
-std::string running_game() {
-  std::function<std::string()> probe;
-  {
-    std::lock_guard<std::mutex> lock(game_probe_mu);
-    probe = game_probe;
-  }
-  return probe ? probe() : std::string();
-}
-
 int online_cpus() {
   const unsigned count = std::thread::hardware_concurrency();
   return static_cast<int>(count);
@@ -116,6 +107,15 @@ std::string rate_text(std::int64_t bytes, double ms) {
 void set_running_game_probe(std::function<std::string()> probe) {
   std::lock_guard<std::mutex> lock(game_probe_mu);
   game_probe = std::move(probe);
+}
+
+std::string running_game() {
+  std::function<std::string()> probe;
+  {
+    std::lock_guard<std::mutex> lock(game_probe_mu);
+    probe = game_probe;
+  }
+  return probe ? probe() : std::string();
 }
 
 InstallClock::InstallClock() : outer_(bound), since_(Clock::now()), window_at_(since_) {
