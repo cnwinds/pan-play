@@ -1292,6 +1292,75 @@ int unpack_threads_test() {
   return 0;
 }
 
+// 用 BLAKE2 校验的单卷 RAR（rar -htb）：能装、中断后能接着装，内容坏了仍要报错。
+int blake2_rar_test() {
+  const auto root = std::filesystem::temp_directory_path() / "panplay-blake2-rar-test";
+  std::error_code ignored;
+  std::filesystem::remove_all(root, ignored);
+  std::filesystem::create_directories(root);
+  struct Cleanup {
+    std::filesystem::path path;
+    ~Cleanup() {
+      std::error_code remove_error;
+      std::filesystem::remove_all(path, remove_error);
+    }
+  } cleanup{root};
+  const std::vector<std::vector<std::uint8_t>> contents{pattern(30000, 61), pattern(30000, 62), pattern(30000, 63)};
+  const auto file_name = [](std::size_t i) { return "f" + std::to_string(i) + ".bin"; };
+  std::string names;
+  for (std::size_t i = 0; i < contents.size(); ++i) {
+    std::ofstream out(root / file_name(i), std::ios::binary);
+    out.write(reinterpret_cast<const char*>(contents[i].data()), static_cast<std::streamsize>(contents[i].size()));
+    names += " " + shell_quoted(root / file_name(i));
+  }
+  // 只存不压：改坏的字节只有校验和能发现。
+  if (!run_rar("a -ep -idq -y -ma5 -m0 -htb " + shell_quoted(root / "game.rar") + names)) {
+    return fail("RAR 没能生成 BLAKE2 校验的测试 RAR");
+  }
+  std::vector<std::uint8_t> packed;
+  {
+    std::ifstream in(root / "game.rar", std::ios::binary);
+    packed.assign(std::istreambuf_iterator<char>(in), {});
+  }
+  std::vector<std::uint8_t> broken = packed;
+  const auto stored = std::search(broken.begin(), broken.end(), contents[1].begin(), contents[1].end());
+  if (stored == broken.end()) return fail("BLAKE2 测试 RAR 里没找到原样存放的内容");
+  *(stored + 12345) ^= 0x01;
+  FakeDrive drive;
+  drive.add("/apps/panplay/Blake CUSA44445/game.rar", std::move(packed));
+  drive.add("/apps/panplay/Broken CUSA44446/game.rar", std::move(broken));
+
+  InstallRequest request;
+  request.dest_prefix = "/data/homebrew";
+  request.source_dir = "/apps/panplay/Blake CUSA44445";
+  for (const bool resume : {false, true}) {
+    const std::string label = resume ? "BLAKE2 校验的 RAR 接着装" : "BLAKE2 校验的 RAR ";
+    auto local = make_local_sink((root / (resume ? "resume" : "whole")).u8string());
+    if (resume) {
+      request.stop_after_output_bytes = 30000 + 5000;
+      const InstallResult stopped = install_game(drive, *local, request);
+      if (stopped.status != "interrupted" || stopped.files_done != 1) {
+        return fail("BLAKE2 校验的 RAR 中断后状态不对: " + stopped.status + " " + stopped.message);
+      }
+      request.stop_after_output_bytes = -1;
+    }
+    const InstallResult installed = install_game(drive, *local, request);
+    if (installed.status != "installed") return fail(label + "没装好: " + installed.message);
+    for (std::size_t i = 0; i < contents.size(); ++i) {
+      std::vector<std::uint8_t> got;
+      const std::string error = local->read_file("/data/homebrew/CUSA44445/" + file_name(i), &got, 1 << 20);
+      if (!error.empty() || got != contents[i]) return fail(label + "内容不对: " + file_name(i) + " " + error);
+    }
+  }
+  request.source_dir = "/apps/panplay/Broken CUSA44446";
+  auto local = make_local_sink((root / "broken").u8string());
+  const InstallResult spoiled = install_game(drive, *local, request);
+  if (spoiled.status != "error" || spoiled.message.find("f1.bin") == std::string::npos) {
+    return fail("内容坏了的 BLAKE2 校验 RAR 没有报错: " + spoiled.status + " " + spoiled.message);
+  }
+  return 0;
+}
+
 int install_clock_test() {
   const auto nap = [](int ms) { std::this_thread::sleep_for(std::chrono::milliseconds(ms)); };
   {
@@ -3090,6 +3159,7 @@ int run_install_pipeline_self_test() {
   if (const int code = big_memory_test()) return code;
   if (const int code = window_wrap_test()) return code;
   if (const int code = unpack_threads_test()) return code;
+  if (const int code = blake2_rar_test()) return code;
   if (const int code = install_clock_test()) return code;
   if (const int code = game_root_test()) return code;
   if (const int code = package_and_duplicate_test()) return code;

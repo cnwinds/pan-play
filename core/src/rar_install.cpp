@@ -673,8 +673,11 @@ std::string extract_pass(DrivePlugin& drive, InstallSink& sink, const std::vecto
     failure = writer.out->finish();
     if (!failure.empty()) break;
     // 跨卷文件的文件头里是本卷那段数据的 CRC，不是整个文件的；整个文件的 CRC 已由 UnRAR 在最后一卷校验过。
+    // 用 BLAKE2 校验的包（rar -htb）里没有 CRC，FileCRC 是 BLAKE2 值的前 4 个字节，内容也已由 UnRAR 校验过；
+    // 这 4 个字节同样能认出是不是同一个文件，所以清单和进度日志里照记。
     const bool split = (header.Flags & RHDF_SPLITAFTER) != 0;
-    if (writer.out->size() != static_cast<std::int64_t>(size) || (!split && writer.out->crc() != header.FileCRC)) {
+    const bool has_crc = !split && header.HashType != RAR_HASH_BLAKE2;
+    if (writer.out->size() != static_cast<std::int64_t>(size) || (has_crc && writer.out->crc() != header.FileCRC)) {
       failure = "校验和不符: " + name;
       break;
     }
