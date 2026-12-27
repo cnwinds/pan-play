@@ -27,6 +27,7 @@ struct StoreMeta {
   std::string locale;
   std::string name;
   std::string cover_url;
+  std::string product_id;  // 默认商品，如 UP4664-PPSA16634_00-SATISFACTORYGAME；早先缓存的记录里没有
   std::string publisher;
   std::string genres;
   std::string release_date;
@@ -60,6 +61,8 @@ using HttpFetch = std::function<HttpResponse(const HttpRequest&)>;
 
 std::string clean_store_name(const std::string& name);
 StoreMeta parse_concept_page(const std::string& html, std::int64_t concept_id);
+// 商店域名下这个商品的封面（440 像素的 JPEG），图床连不上时用。商品编号认不出时为空。
+std::string store_image_url(const std::string& product_id);
 
 // 依次试港服简体、港服繁体、美服。网络失败或被拒时返回 false，没收录时返回 true 且 found 为 false。
 // 连接中途断掉的页面隔 retry_wait（第二次再加倍）重试，三次都断才算失败。
@@ -85,6 +88,7 @@ class StoreMetaCache {
   void prioritize_locked(std::int64_t concept_id);
   bool has_ready_locked() const;
   void process(std::int64_t concept_id);
+  std::string cover_from_store(StoreMeta* meta, std::string* why);
   void throttle();
   void load();
   void save_locked();

@@ -460,6 +460,80 @@ int check_request_cover() {
   return result;
 }
 
+// 图床连不上时：先向商店要图，商店没有再下原图；早先缓存里没有商品编号的先补查。本机已有的封面不被替换。
+int check_cover_fallback() {
+  const std::filesystem::path dir =
+      std::filesystem::temp_directory_path() / ("panplay-store-meta-fallback-" + std::to_string(std::rand()));
+  std::filesystem::remove_all(dir);
+  std::filesystem::create_directories(dir / "covers");
+  const auto now = std::chrono::duration_cast<std::chrono::seconds>(
+                       std::chrono::system_clock::now().time_since_epoch()).count();
+  {
+    std::ofstream out(dir / "store-meta.json", std::ios::binary);
+    out << "{\"version\":3,\"concepts\":{\"42\":{\"found\":true,\"locale\":\"zh-hans-hk\",\"name\":\"旧缓存\",\"cover_url\":"
+           "\"https://image.api.playstation.com/vulcan/ap/rnd/42.png\",\"meta_ver\":"
+        << kStoreMetaVersion << ",\"fetched_at\":" << now << "}}}";
+  }
+  const std::string host = "https://image.api.playstation.com/vulcan/ap/rnd/";
+  const std::string store_image =
+      "https://store.playstation.com/store/api/chihiro/00_09_000/container/HK/zh/19/HP0001-PPSA00001_00-X/image?w=440&h=440";
+  const std::string from_store("\xFF\xD8\xFF\xE0store", 9);
+  const std::string original("\x89PNG original", 13);
+  bool store_has_image = true;
+  std::vector<std::string> requested;
+  const HttpFetch fake = [&](const HttpRequest& request) {
+    requested.push_back(request.url);
+    for (const int id : {40, 41, 42}) {
+      const std::string text = std::to_string(id);
+      if (request.url == "https://store.playstation.com/zh-hans-hk/concept/" + text) {
+        return HttpResponse{200, sample_page(id, "图床坏了" + text, host + text + ".png"), ""};
+      }
+      if (request.url == "https://vulcan.dl.playstation.net/ap/rnd/" + text + ".png") return HttpResponse{200, original, ""};
+    }
+    if (request.url == store_image) {
+      return store_has_image ? HttpResponse{200, from_store, ""} : HttpResponse{404, "{\"codes\":[]}", ""};
+    }
+    return HttpResponse{0, "", "证书校验失败: image.api.playstation.com"};
+  };
+  const auto saved = [&](const StoreMetaCache& cache, std::int64_t id) {
+    std::ifstream in(cache.cover_file(id), std::ios::binary);
+    return std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+  };
+
+  int result = 0;
+  {
+    StoreMetaCache cache(dir, fake, 0);
+    StoreMeta meta;
+    const auto run = [&](std::int64_t id) {
+      cache.lookup(id, nullptr);
+      while (cache.run_once()) {
+      }
+      return cache.lookup(id, &meta) == StoreMetaState::ready && meta.has_cover;
+    };
+    if (!run(40) || saved(cache, 40) != from_store) result = fail("图床连不上时应向商店要封面");
+    if (!result && meta.product_id != "HP0001-PPSA00001_00-X") result = fail("没有取到默认商品编号: " + meta.product_id);
+    if (!result && (!run(42) || saved(cache, 42) != from_store)) result = fail("早先的缓存没有商品编号时应补查后再取封面");
+    store_has_image = false;
+    if (!result && (!run(41) || saved(cache, 41) != original)) result = fail("商店也没有时应下原图");
+    if (!result) {
+      requested.clear();
+      cache.refresh(40);
+      while (cache.run_once()) {
+      }
+      if (saved(cache, 40) != from_store || requested.size() != 2) result = fail("图床连不上时不该动本机已有的封面");
+    }
+  }
+  if (!result) {
+    StoreMetaCache reopened(dir, fake, 0);
+    StoreMeta meta;
+    reopened.lookup(41, &meta);
+    if (meta.product_id != "HP0001-PPSA00001_00-X") result = fail("商品编号没有持久化");
+  }
+  std::error_code ec;
+  std::filesystem::remove_all(dir, ec);
+  return result;
+}
+
 // 后台同时抓多款：和盘架一样几个线程一起抓，不然整个游戏库要排很久。
 int check_workers() {
   const std::filesystem::path dir =
@@ -518,6 +592,7 @@ int run_store_meta_self_test() {
   if (const int code = check_upgrade()) return code;
   if (const int code = check_legacy_cover()) return code;
   if (const int code = check_request_cover()) return code;
+  if (const int code = check_cover_fallback()) return code;
   return check_workers();
 }
 

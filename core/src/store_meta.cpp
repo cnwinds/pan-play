@@ -371,6 +371,12 @@ HttpRequest page_request(const std::string& url) {
   return request;
 }
 
+// 图床背后的原图，不能缩小，一张 1～2 MB。
+std::string original_image_url(const std::string& cover_url) {
+  const std::string prefix = "https://image.api.playstation.com/vulcan/";
+  return starts_with(cover_url, prefix) ? "https://vulcan.dl.playstation.net/" + cover_url.substr(prefix.size()) : "";
+}
+
 bool gunzip_body(std::string* body) {
   if (body->size() < 2 || static_cast<unsigned char>((*body)[0]) != 0x1F ||
       static_cast<unsigned char>((*body)[1]) != 0x8B) {
@@ -449,6 +455,12 @@ StoreMeta parse_concept_page(const std::string& html, std::int64_t concept_id) {
   meta.found = true;
   meta.cover_url = pick_image(concept_node);
   if (meta.cover_url.empty()) meta.cover_url = pick_image(product);
+  if (const Json* link = concept_node->get("defaultProduct")) {
+    // "Product:UP4664-PPSA16634_00-SATISFACTORYGAME"，后面可能还带 ":zh-hans-hk"。
+    const std::string ref = link->str("__ref");
+    const std::string prefix = "Product:";
+    if (starts_with(ref, prefix)) meta.product_id = ref.substr(prefix.size(), ref.find(':', prefix.size()) - prefix.size());
+  }
   meta.publisher = first_of(concept_node, product, "publisherName");
   meta.genres = joined_genres(concept_node);
   if (meta.genres.empty()) meta.genres = joined_genres(product);
@@ -466,6 +478,24 @@ StoreMeta parse_concept_page(const std::string& html, std::int64_t concept_id) {
   if (const Json* edition = first_field(cache, product, concept_node, "edition")) meta.edition = edition->str("name");
   meta.meta_ver = kStoreMetaVersion;
   return meta;
+}
+
+std::string store_image_url(const std::string& product_id) {
+  const bool plain = std::all_of(product_id.begin(), product_id.end(), [](unsigned char c) {
+    return (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || c == '-' || c == '_';
+  });
+  if (product_id.size() < 20 || !plain) return "";
+  // 商品只在自己那个区的商店里查得到，编号的第一个字母就是区。
+  const char* store = "US/en";
+  switch (product_id[0]) {
+    case 'E': store = "GB/en"; break;
+    case 'H': store = "HK/zh"; break;
+    case 'J': store = "JP/ja"; break;
+    case 'K': store = "KR/ko"; break;
+    default: break;
+  }
+  return std::string("https://store.playstation.com/store/api/chihiro/00_09_000/container/") + store + "/19/" + product_id +
+         "/image?w=440&h=440";
 }
 
 bool StoreMeta::has_cn_sub() const { return any_chinese(screen_langs); }
@@ -653,6 +683,37 @@ void StoreMetaCache::throttle() {
   last_request_[id] = now;
 }
 
+// 图床连不上时（2026 年 12 月 25 日起，它在国内节点上的证书过期了）从别处取同一张封面，取不到时为空、why 补上原因。
+// 先向商店要缩好的，商店没有再下原图。早先缓存的记录没有商品编号，重抓一次商店页补上。
+std::string StoreMetaCache::cover_from_store(StoreMeta* meta, std::string* why) {
+  if (meta->product_id.empty()) {
+    StoreMeta page;
+    std::string error;
+    if (fetch_store_meta(meta->concept_id, fetch_, &page, &error, [this] { throttle(); },
+                         std::chrono::milliseconds(min_interval_ms_ * 3))) {
+      meta->product_id = page.product_id;
+    } else {
+      *why += "；商店页：" + error;
+    }
+  }
+  const std::pair<const char*, std::string> sources[] = {{"商店", store_image_url(meta->product_id)},
+                                                         {"原图", original_image_url(meta->cover_url)}};
+  for (const auto& [label, url] : sources) {
+    if (url.empty()) {
+      *why += std::string("；") + label + "：没有地址";
+      continue;
+    }
+    throttle();
+    const HttpResponse image = fetch_(store_request(url));
+    if (image.error.empty() && image.status == 200 && looks_like_image(image.body)) return image.body;
+    *why += std::string("；") + label + "：" +
+            (!image.error.empty()     ? image.error
+             : image.status == 200 ? std::string("回的不是图片")
+                                   : "HTTP " + std::to_string(image.status));
+  }
+  return "";
+}
+
 void StoreMetaCache::process(std::int64_t concept_id) {
   const std::filesystem::path cover_path = cover_file(concept_id);
   StoreMeta meta;
@@ -704,19 +765,33 @@ void StoreMetaCache::process(std::int64_t concept_id) {
     const std::string url =
         meta.cover_url + (meta.cover_url.find('?') == std::string::npos ? "?w=440&fmt=jpg" : "&w=440&fmt=jpg");
     const HttpResponse image = fetch_(store_request(url));
+    std::string cover;
     if (image.error.empty() && image.status == 200 && looks_like_image(image.body)) {
+      cover = image.body;
+    } else if (image.error.empty() && (image.status == 200 || image.status == 404)) {
+      meta.cover_url.clear();
+    } else if (std::filesystem::exists(cover_path)) {
+      // 重新获取时图床连不上，留着原来那张。
+      cover_offline = true;
+    } else {
+      std::string why = "图床：" + (image.error.empty() ? "HTTP " + std::to_string(image.status) : image.error);
+      cover = cover_from_store(&meta, &why);
+      if (cover.empty()) {
+        log_warn("商店封面 " + std::to_string(concept_id) + " 暂时取不到（" + why + "）");
+        cover_offline = true;
+      } else {
+        PANPLAY_DEBUG("商店封面 " + std::to_string(concept_id) + " 改从别处取到（" + why + "）");
+      }
+    }
+    if (!cover.empty()) {
       std::filesystem::path tmp = cover_path;
       tmp += ".tmp";
       std::ofstream file(tmp, std::ios::binary | std::ios::trunc);
-      file.write(image.body.data(), static_cast<std::streamsize>(image.body.size()));
+      file.write(cover.data(), static_cast<std::streamsize>(cover.size()));
       file.close();
       std::error_code ec;
       if (file) std::filesystem::rename(tmp, cover_path, ec);
       else std::filesystem::remove(tmp, ec);
-    } else if (image.error.empty() && (image.status == 200 || image.status == 404)) {
-      meta.cover_url.clear();
-    } else {
-      cover_offline = true;
     }
   }
   meta.has_cover = meta.found && std::filesystem::exists(cover_path);
@@ -752,6 +827,7 @@ void StoreMetaCache::load() {
     meta.locale = node.str("locale");
     meta.name = node.str("name");
     meta.cover_url = node.str("cover_url");
+    meta.product_id = node.str("product_id");
     meta.publisher = node.str("publisher");
     meta.genres = node.str("genres");
     meta.release_date = node.str("release_date");
@@ -791,7 +867,8 @@ void StoreMetaCache::save_locked() {
     first = false;
     json += "\"" + std::to_string(id) + "\":{\"found\":" + (meta.found ? "true" : "false") + ",\"locale\":\"" +
             json_escape(meta.locale) + "\",\"name\":\"" + json_escape(meta.name) + "\",\"cover_url\":\"" +
-            json_escape(meta.cover_url) + "\",\"publisher\":\"" + json_escape(meta.publisher) + "\",\"genres\":\"" +
+            json_escape(meta.cover_url) + "\",\"product_id\":\"" + json_escape(meta.product_id) + "\",\"publisher\":\"" +
+            json_escape(meta.publisher) + "\",\"genres\":\"" +
             json_escape(meta.genres) + "\",\"release_date\":\"" + json_escape(meta.release_date) +
             "\",\"description\":\"" + json_escape(meta.description) + "\",\"rating\":" + format_rating(meta.rating) +
             ",\"rating_count\":" + std::to_string(meta.rating_count) + ",\"rating_dist\":" + json_ints(meta.rating_dist) +
@@ -837,7 +914,8 @@ int run_store_meta_cli(const std::string& concept_id) {
   std::size_t cut = std::min<std::size_t>(meta.description.size(), 300);
   while (cut > 0 && cut < meta.description.size() && (static_cast<unsigned char>(meta.description[cut]) & 0xC0) == 0x80) --cut;
   std::cout << "地区     " << meta.locale << "\n名称     " << meta.name << "\n发行商   " << meta.publisher << "\n类型     "
-            << meta.genres << "\n发售日   " << meta.release_date << "\n封面     " << meta.cover_url << "\n";
+            << meta.genres << "\n发售日   " << meta.release_date << "\n封面     " << meta.cover_url << "\n备用封面 "
+            << store_image_url(meta.product_id) << "\n";
   const auto join = [](const std::vector<std::string>& items) {
     std::string out;
     for (const auto& item : items) out += (out.empty() ? "" : ",") + item;
