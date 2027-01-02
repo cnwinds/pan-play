@@ -143,6 +143,7 @@ struct BaiduConfig {
 };
 
 std::unique_ptr<DrivePlugin> make_baidu_drive(BaiduConfig config);
+int run_baidu_directory_self_test();
 
 // 插件在设置页要用户填的一项参数。
 struct DriveField {

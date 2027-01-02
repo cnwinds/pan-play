@@ -16,6 +16,7 @@
 #include <deque>
 #include <filesystem>
 #include <fstream>
+#include <iostream>
 #include <map>
 #include <mutex>
 #include <random>
@@ -216,6 +217,54 @@ class CookieJar {
   std::vector<Cookie> cookies_;
 };
 
+bool valid_file_id(const std::string& id) {
+  return !id.empty() && id.size() <= 20 && id.front() != '0' && id.find_first_not_of("0123456789") == std::string::npos;
+}
+
+// 与盘架一样，只提交一次完整路径。PKG 的创建回执对应 @pkg，后续移动和清理要用它的上级编号。
+template <typename List, typename Create>
+std::string prepare_item_directory(const std::string& dest, std::string& stage_id, List list, Create create) {
+  const auto slash = dest.rfind('/');
+  const bool pkg = dest.substr(slash + 1) == "@pkg";
+  const auto stage = pkg ? dest.substr(0, slash) : dest;
+  const auto split = stage.rfind('/');
+  if (split == std::string::npos || split == 0 || split + 1 == stage.size()) return "无效的临时目录";
+  const auto parent = stage.substr(0, split);
+  const auto name = stage.substr(split + 1);
+  std::string error;
+  const auto before = list(parent, &error);
+  if (!error.empty()) return error;
+  for (const auto& entry : before) {
+    if (entry.name == name || entry.path == stage) return "临时目录已被占用，请重试";
+  }
+
+  std::string created_id;
+  if (auto why = create(dest, &created_id); !why.empty()) return why;
+  // 新目录可能稍后才出现在列表中。只重查，不重复建目录，也不接管已有目录。
+  for (const int delay_ms : {0, 200, 500, 1000}) {
+    if (delay_ms) std::this_thread::sleep_for(std::chrono::milliseconds(delay_ms));
+    const auto entries = list(parent, &error);
+    if (!error.empty()) return error;
+    const auto top = std::find_if(entries.begin(), entries.end(), [&](const auto& e) { return e.name == name; });
+    if (top == entries.end()) continue;
+    if (!top->is_dir || !valid_file_id(top->file_id) || top->path != stage) break;
+    auto actual_id = top->file_id;
+    if (pkg) {
+      const auto children = list(stage, &error);
+      if (!error.empty()) return error;
+      if (children.empty()) continue;
+      const auto& child = children.front();
+      if (children.size() != 1 || !child.is_dir || child.name != "@pkg" || child.path != dest ||
+          !valid_file_id(child.file_id)) break;
+      actual_id = child.file_id;
+    }
+    if (!created_id.empty() && created_id != actual_id) break;
+    stage_id = top->file_id;
+    return "";
+  }
+  return "无法确认新建的临时目录，请检查 " + stage;
+}
+
 class BaiduStream final : public ByteStream {
  public:
   BaiduStream(std::unique_ptr<HttpStream> http, std::int64_t expected) : http_(std::move(http)), left_(expected) {}
@@ -348,6 +397,11 @@ class BaiduDrive final : public DrivePlugin {
   }
 
   std::vector<DriveEntry> list(const std::string& path, std::string* error) override {
+    return list_directory(path, error, false);
+  }
+
+ private:
+  std::vector<DriveEntry> list_directory(const std::string& path, std::string* error, bool missing_as_empty) {
     std::vector<DriveEntry> entries;
     const std::string cookie = pan_cookie();
     if (cookie.empty()) {
@@ -365,11 +419,13 @@ class BaiduDrive final : public DrivePlugin {
       }
       std::string parse_error;
       Json json = Json::parse(response.body, &parse_error);
-      if (!parse_error.empty()) {
-        if (error) *error = parse_error;
+      const auto* result = json.get("errno");
+      if (response.status != 200 || !parse_error.empty() || !result || result->type != Json::Type::number) {
+        if (error) *error = "百度列目录返回异常，状态 " + std::to_string(response.status);
         return {};
       }
       const int code = static_cast<int>(json.num("errno"));
+      if (missing_as_empty && code == -9 && start == 0) return {};
       if (code != 0) {
         if (error) *error = code == kErrnoNotLoggedIn ? signed_out() : "百度列目录失败 errno=" + std::to_string(code);
         return {};
@@ -399,6 +455,7 @@ class BaiduDrive final : public DrivePlugin {
     return entries;
   }
 
+ public:
   ReadResult read_at(const std::string& file_id, std::int64_t offset, std::size_t length) override {
     ReadResult result;
     if (offset < 0 || length == 0) {
@@ -551,8 +608,7 @@ class BaiduDrive final : public DrivePlugin {
 
   ShareTransfer transfer_share_item(const std::string& surl, const std::string& pwd, const std::string& file_id,
                                     const std::string& dest_dir) override {
-    if (file_id.empty() || file_id.size() > 20 || file_id.front() == '0' ||
-        file_id.find_first_not_of("0123456789") != std::string::npos) {
+    if (!valid_file_id(file_id)) {
       return {{}, "分享文件编号无效，请重新同步资源库", true, false, {}};
     }
     return transfer_selection(surl, pwd, dest_dir, &file_id);
@@ -567,19 +623,16 @@ class BaiduDrive final : public DrivePlugin {
       out.error = error;
       return out;
     }
-    const auto slash = dest_dir.find_last_of('/');
-    const auto parent = slash == 0 ? std::string() : dest_dir.substr(0, slash);
-    // 独立 PKG 转进临时目录的 @pkg，整个文件夹直接转进临时目录。重名即停止。
-    const auto temp = file_id && dest_dir.substr(slash + 1) == "@pkg" ? parent : dest_dir;
-    // 单文件还需创建临时目录的上级，首次使用时它可能不存在。
-    const auto ancestor = file_id && temp == parent ? temp.substr(0, temp.find_last_of('/')) : std::string();
-    for (const std::string& dir : {ancestor, parent, dest_dir}) {
-      if (dir.empty()) continue;
-      if (auto error = make_dir(token, dir, file_id && dir == temp ? &out.created_dir_id : nullptr); !error.empty()) {
-        out.error = error;
-        return out;
-      }
+    if (file_id) {
+      out.error = prepare_item_directory(dest_dir, out.created_dir_id,
+          [&](const std::string& path, std::string* error) { return list_directory(path, error, true); },
+          [&](const std::string& path, std::string* id) { return make_dir(token, path, id); });
+    } else {
+      const auto slash = dest_dir.find_last_of('/');
+      if (slash != 0 && slash != std::string::npos) out.error = make_dir(token, dest_dir.substr(0, slash));
+      if (out.error.empty()) out.error = make_dir(token, dest_dir);
     }
+    if (!out.error.empty()) return out;
     std::string randsk;
     if (!pwd.empty()) {
       if (auto error = verify_share(surl, pwd, true, &randsk, &out.invalid); !error.empty()) {
@@ -912,8 +965,9 @@ class BaiduDrive final : public DrivePlugin {
     if (code == -8 && !exclusive_id) return "";
     if (code != 0) return "建网盘目录 " + path + " 失败 errno=" + std::to_string(code);
     if (exclusive_id) {
-      *exclusive_id = created.str("fs_id");
-      if (exclusive_id->empty()) return "无法确认新建临时目录编号，请检查 " + path;
+      if ((!created.str("path").empty() && created.str("path") != path) ||
+          (created.get("isdir") && created.num("isdir") != 1)) return "网盘返回的目录与请求不符，请检查 " + path;
+      *exclusive_id = created.str("fs_id");  // 有些创建回执没有编号，转存前由目录列表核实。
     }
     return "";
   }
@@ -954,7 +1008,8 @@ class BaiduDrive final : public DrivePlugin {
     if (!response.error.empty()) return response.error;
     std::string parse_error;
     *out = Json::parse(response.body, &parse_error);
-    if (!parse_error.empty() || out->get("errno") == nullptr) {
+    const auto* result = out->get("errno");
+    if (response.status != 200 || !parse_error.empty() || !result || result->type != Json::Type::number) {
       return "百度返回的内容看不懂，状态 " + std::to_string(response.status);
     }
     if (out->num("errno") == kErrnoNotLoggedIn) return signed_out();
@@ -1170,6 +1225,43 @@ class BaiduDrive final : public DrivePlugin {
 };
 
 }  // namespace
+
+int run_baidu_directory_self_test() {
+  const std::string stage = "/盘游/pick-1234";
+  const DriveEntry top{"9007199254740993", "pick-1234", stage, true};
+  const DriveEntry child{"9007199254740994", "@pkg", stage + "/@pkg", true};
+  for (const bool pkg : {false, true}) {
+    const auto& dest = pkg ? child : top;
+    for (const std::string mode : {"ok", "missing-id", "occupied", "denied", "wrong-id", "late", "list-error"}) {
+      int creates = 0, reads = 0;
+      const auto list = [&](const std::string& path, std::string* error) -> std::vector<DriveEntry> {
+        if (path == "/盘游") {
+          if (!creates && mode != "occupied") return {};
+          if (mode == "late" && ++reads == 1) return {};
+          if (mode == "list-error") *error = "读取失败";
+          return {top};
+        }
+        if (pkg && path == stage && creates) return {child};
+        *error = "列错目录";
+        return {};
+      };
+      const auto create = [&](const std::string& path, std::string* id) -> std::string {
+        ++creates;
+        if (path != dest.path || mode == "denied") return "建目录失败";
+        if (mode != "missing-id") *id = mode == "wrong-id" ? "123" : dest.file_id;
+        return "";
+      };
+      std::string id;
+      const auto error = prepare_item_directory(dest.path, id, list, create);
+      const bool success = mode == "ok" || mode == "late" || mode == "missing-id";
+      if (creates != (mode == "occupied" ? 0 : 1) || error.empty() != success || id != (success ? top.file_id : "")) {
+        std::cerr << "百度单项转存建目录自测失败 " << dest.path << " " << mode << " " << error << "\n";
+        return 1;
+      }
+    }
+  }
+  return 0;
+}
 
 std::unique_ptr<DrivePlugin> make_baidu_drive(BaiduConfig config) {
   return std::make_unique<BaiduDrive>(std::move(config));

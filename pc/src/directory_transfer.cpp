@@ -38,7 +38,8 @@ bool matches(const DriveEntry& item, const std::string& path) {
 
 std::string temp_path() {
   std::random_device random;
-  std::string path = "/盘游/.pick-";
+  // 用普通目录名，避免网盘拒绝以点号开头的路径。
+  std::string path = "/盘游/pick-";
   for (int i = 0; i < 4; ++i) {
     const auto bits = random();
     for (int shift = 0; shift < 32; shift += 4) path += "0123456789abcdef"[(bits >> shift) & 15];
@@ -139,8 +140,7 @@ std::string install_copy(DrivePlugin& drive, const std::string& root, const std:
 
   const auto top = find_dir(drive, "/盘游", stage.path, error);
   if (!error.empty()) return error;
-  if (top.file_id.empty() || (!stage.id.empty() && top.file_id != stage.id)) return "无法确认转存的临时目录";
-  stage.id = top.file_id;
+  if (stage.id.empty() || top.file_id != stage.id) return "无法确认转存的临时目录";
   if (cancel.cancelled()) return "已暂停";
   const auto entries = drive.list(dest, &error);
   if (!error.empty()) return error;
@@ -227,6 +227,7 @@ int run_directory_transfer_self_test() {
     int requests = 0;
     int removed = 0;
     bool replace_temp = false;
+    bool missing_id = false;
     bool race = false;
     int moves = 0, checks = 0, hidden = 0;
     bool move_timeout = false;
@@ -279,7 +280,9 @@ int run_directory_transfer_self_test() {
       ++requests;
       const bool file = panplay::variant_format(dest) == "pkg";
       temp = file ? panplay::game_dir_of(dest) : dest;
-      if (id != "9007199254740993" || temp.rfind("/盘游/.pick-", 0) != 0) return {{}, "选错文件", true, false, {}};
+      if (id != "9007199254740993" || temp.rfind("/盘游/pick-", 0) != 0) {
+        return {{}, "选错文件或临时目录", true, false, {}};
+      }
       put("/盘游", "parent");
       put(temp, replace_temp ? "other" : "mine");
       if (file) {
@@ -292,7 +295,7 @@ int run_directory_transfer_self_test() {
         put(dest + "/demo/eboot.bin", "eboot", 7);
       }
       if (stop) stop->cancel();
-      return {{}, "", false, false, "mine"};
+      return {{}, "", false, false, missing_id ? "" : "mine"};
     }
     std::string move_path(const std::string& from, const std::string& to) override {
       if (from == temp) ++moves;
@@ -360,6 +363,11 @@ int run_directory_transfer_self_test() {
   TestDrive changed;
   changed.replace_temp = true;
   if (!run(changed).empty() || error.empty() || changed.removed != 0) return bad("不能清理已被替换的临时目录");
+  TestDrive unconfirmed;
+  unconfirmed.missing_id = true;
+  if (!run(unconfirmed).empty() || error.empty() || unconfirmed.removed || unconfirmed.moves) {
+    return bad("不能仅根据路径接管编号未确认的临时目录");
+  }
   TestDrive race;
   race.race = true;
   if (!run(race).empty() || error.empty() || race.removed != 1 || race.files["/lib/DEMO00520"].file_id != "external") {

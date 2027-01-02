@@ -726,6 +726,7 @@ int check_homebrew() {
 
 int run_shelf_self_test() {
   if (const int result = run_directory_metadata_self_test()) return result;
+  if (const int result = panplay::run_baidu_directory_self_test()) return result;
   if (const int result = run_directory_transfer_self_test()) return result;
   const auto saved = shelf_library();
   if (const int parse = check_parse()) return parse;
