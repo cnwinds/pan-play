@@ -10,6 +10,7 @@
 #include <fstream>
 #include <mutex>
 #include <sstream>
+#include <unordered_set>
 #include <thread>
 
 namespace {
@@ -118,6 +119,14 @@ void sync_loop(const std::function<std::shared_ptr<panplay::DrivePlugin>()>& ope
 
 }  // namespace
 
+std::vector<std::string> ShelfGame::formats_from(const std::string& source_id) const {
+  std::vector<std::string> formats;
+  for (const auto& variant : variants) {
+    if (variant.source_id == source_id) formats.push_back(shelf_variant_dir(variant.format).substr(1));
+  }
+  return formats;
+}
+
 const ShelfGame* ShelfLibrary::find(const std::string& title_id) const {
   if (title_id.empty()) return nullptr;
   for (const auto& game : games) {
@@ -219,6 +228,15 @@ std::shared_ptr<ShelfLibrary> parse_shelf_library(const std::string& text, std::
   auto library = std::make_shared<ShelfLibrary>();
   library->generated_at = static_cast<std::int64_t>(json.num("generated_at"));
   library->library_dir = json.str("library_dir");
+  // 选项取整份资源库，空来源也保留。冒号开头的 ID 留给本地分类。
+  std::unordered_set<std::string> ids;
+  if (const auto* sources = json.get("sources")) {
+    for (const auto& entry : sources->array) {
+      ShelfSource source{entry.str("id"), entry.str("name"), entry.str("kind")};
+      if (source.id.empty() || source.id.front() == ':' || source.name.empty() || !ids.insert(source.id).second) continue;
+      library->sources.push_back(std::move(source));
+    }
+  }
   for (const auto& item : games->array) {
     ShelfGame game;
     game.title_id = item.str("title_id");
@@ -245,6 +263,7 @@ std::shared_ptr<ShelfLibrary> parse_shelf_library(const std::string& text, std::
       for (const auto& entry : variants->array) {
         ShelfVariant variant;
         variant.format = entry.str("format");
+        variant.source_id = entry.str("source_id");
         variant.size = static_cast<std::int64_t>(entry.num("size"));
         // 自制程序已经在网盘里。即使有多余的分享字段，也不允许按普通游戏转存或清理。
         if (game.homebrew()) {
@@ -270,6 +289,20 @@ std::shared_ptr<ShelfLibrary> parse_shelf_library(const std::string& text, std::
       }
     }
     if (game.title_id.empty() || game.variants.empty()) continue;
+    for (auto& variant : game.variants) {
+      if (!variant.source_id.empty() && variant.source_id.front() != ':' && ids.count(variant.source_id)) continue;
+      // 旧版只有一段来源文字，可能包含顿号，不拆成多个来源，也不猜测格式归属。
+      ShelfSource fallback;
+      if (!game.info.source_name.empty()) {
+        fallback = {":legacy:" + game.info.source_name, game.info.source_name, "legacy"};
+      } else if (game.homebrew()) {
+        fallback = {":manual", "手动添加的自制程序", "manual"};
+      } else {
+        fallback = {":unknown", "未标注来源", "unknown"};
+      }
+      variant.source_id = fallback.id;
+      if (ids.insert(fallback.id).second) library->sources.push_back(std::move(fallback));
+    }
     library->games.push_back(std::move(game));
   }
   return library;
@@ -379,10 +412,10 @@ void start_shelf_library_sync(std::function<std::shared_ptr<panplay::DrivePlugin
   }).detach();
 }
 
-void refresh_shelf_library_if_stale() {
+void refresh_shelf_library_if_stale(bool manual) {
   {
     std::lock_guard<std::mutex> lock(mu);
-    if (refresh_wanted || Clock::now() - refreshed_at < kStaleAfter) return;
+    if (refresh_wanted || (!manual && Clock::now() - refreshed_at < kStaleAfter)) return;
     refresh_wanted = true;
   }
   wake.notify_all();

@@ -991,13 +991,28 @@ std::int64_t listed_bytes(const std::string& sizes, const std::string& key, cons
   return chosen ? chosen->bytes : 0;
 }
 
+std::string game_sources_json(const ShelfLibrary* library, bool has_other) {
+  std::string out = "[";
+  const auto add = [&](const ShelfSource& source) {
+    if (out.size() > 1) out += ",";
+    out += "{\"id\":\"" + panplay::json_escape(source.id) + "\",\"name\":\"" +
+           panplay::json_escape(source.name) + "\",\"kind\":\"" + panplay::json_escape(source.kind) + "\"}";
+  };
+  if (library) {
+    for (const auto& source : library->sources) add(source);
+  }
+  if (has_other) add({":drive", "网盘或主机上的其他游戏", "drive"});
+  return out + "]";
+}
+
 // 一页游戏。filter 是 all/installed/continue（装到一半）/todo（没装过），q 匹配目录名、Title ID、展示名和英文名。
 // cn=1 只留商店标了中文字幕或语音的，multi=1 只留支持两人以上的，homebrew=1 只留盘架里添加的自制程序；
 // sort 是 newest（和盘架一样按收录时间从新到旧）/rating/release/name，不传按目录顺序。
-// total 是符合筛选的总数，all/installed 是整个游戏库的数量。
+// total 是符合全部筛选的总数，all/installed/continue 只按来源统计，来源选项不受分页和搜索影响。
 std::string games_json(panplay::DrivePlugin& drive, const std::string& query) {
   const bool fresh = query_param(query, "fresh") == "1";
   const std::string filter = query_param(query, "filter");
+  const std::string source = query_param(query, "source");
   const std::string needle = ascii_lower(query_param(query, "q"));
   const std::size_t offset = static_cast<std::size_t>(std::max(0L, std::strtol(query_param(query, "offset").c_str(), nullptr, 10)));
   long limit = std::strtol(query_param(query, "limit").c_str(), nullptr, 10);
@@ -1026,6 +1041,8 @@ std::string games_json(panplay::DrivePlugin& drive, const std::string& query) {
   std::vector<Row> rows;
   std::size_t installed = 0;
   std::size_t continuing = 0;
+  std::size_t all = 0;
+  bool has_other = false;
   // drive：网盘游戏库目录里的；console：装在主机上、网盘里已经没有的；shelf：盘架资源库里有、网盘里还没有的，
   // 路径按转存后会放的位置拼，装的时候先转存（ADR 0011）。
   enum class Where { drive, console, shelf };
@@ -1061,6 +1078,15 @@ std::string games_json(panplay::DrivePlugin& drive, const std::string& query) {
     const ShelfGame* shelf = found == shelf_games.end() ? nullptr : found->second;
     const ShelfGame* listed_game = library ? library->find(folder.title_id) : nullptr;
     const bool homebrew = listed_game != nullptr && listed_game->homebrew();
+    std::vector<std::string> source_formats;
+    if (!listed_game) {
+      has_other = true;
+      if (!source.empty() && source != ":drive") continue;
+    } else if (!source.empty()) {
+      source_formats = listed_game->formats_from(source);
+      if (source_formats.empty()) continue;
+    }
+    ++all;
     std::string state = "need-settings";
     if (where == Where::console) state = "installed";
     else if (listing->sink_ready) state = shelf_state(placement, folder.name, folder.title_id, folder.path);
@@ -1090,12 +1116,13 @@ std::string games_json(panplay::DrivePlugin& drive, const std::string& query) {
     // 打开过详情、读过压缩包的才知道指纹；没读过的不查，列表不为这个多发请求。
     std::string review_field = where == Where::console ? ",\"on_drive\":false" : "";
     if (shelf && !homebrew) review_field += ",\"remote\":true";
+    if (!homebrew && !source_formats.empty()) review_field += ",\"source_formats\":" + json_string_array(source_formats);
     if (const auto review = find_review(listed_fingerprint(listing->key, folder.path))) {
       review_field += std::string(",\"review_state\":\"") + (review->playable ? "good" : "bad") + "\"";
     } else if (shelf) {
       // 盘架把分享和评价对上了的，网盘里还没有也能标出来。
       for (const auto& variant : shelf->variants) {
-        if (!variant.reviewed) continue;
+        if (!variant.reviewed || (!source.empty() && variant.source_id != source)) continue;
         review_field += std::string(",\"review_state\":\"") + (variant.playable ? "good" : "bad") + "\"";
         break;
       }
@@ -1106,10 +1133,13 @@ std::string games_json(panplay::DrivePlugin& drive, const std::string& query) {
       bytes = listed_game->variants.front().size;
     }
     if (!on_drive && shelf) {
-      bytes = std::min_element(shelf->variants.begin(), shelf->variants.end(), [](const auto& left, const auto& right) {
-                return panplay::variant_rank(shelf_variant_dir(left.format).substr(1)) <
-                       panplay::variant_rank(shelf_variant_dir(right.format).substr(1));
-              })->size;
+      const ShelfVariant* preferred = nullptr;
+      for (const auto& variant : shelf->variants) {
+        if (!source.empty() && variant.source_id != source) continue;
+        if (!preferred || panplay::variant_rank(shelf_variant_dir(variant.format).substr(1)) <
+                          panplay::variant_rank(shelf_variant_dir(preferred->format).substr(1))) preferred = &variant;
+      }
+      if (preferred) bytes = preferred->size;
     }
     rows.push_back({folder_json(folder.name, folder.path, folder.title_id, bytes, state, meta + review_field),
                     shown.empty() ? folder.name : shown, std::move(store), listed_game ? listed_game->added_at : 0});
@@ -1144,7 +1174,8 @@ std::string games_json(panplay::DrivePlugin& drive, const std::string& query) {
   }
   const std::size_t matched = rows.size();
   return "{\"games\":[" + items + "],\"offset\":" + std::to_string(offset) + ",\"total\":" + std::to_string(matched) +
-         ",\"all\":" + std::to_string(entries.size()) + ",\"installed\":" + std::to_string(installed) +
+         ",\"sources\":" + game_sources_json(library.get(), has_other) +
+         ",\"all\":" + std::to_string(all) + ",\"installed\":" + std::to_string(installed) +
          ",\"continue\":" + std::to_string(continuing) + ",\"need_settings\":" + (listing->dest_ready ? "false" : "true") + ",\"version\":" + std::to_string(version) + "}";
 }
 
@@ -2716,6 +2747,11 @@ void handle_client(SOCKET client, bool local_peer) {
     reply_json(client, 200, shelf_library_status_json(load_settings().library_path()));
     return;
   }
+  if (method == "POST" && target == "/api/shelf-library/refresh") {
+    refresh_shelf_library_if_stale(true);
+    reply_json(client, 200, "{\"ok\":true}");
+    return;
+  }
   // 详情页「⋯ › 让盘架重新分析」。
   if (method == "POST" && target == "/api/shelf-feedback") {
     std::string parse_error;
@@ -3411,7 +3447,14 @@ int run_server(const ServerOptions& options) {
   load_queue();
   start_review_sync(open_drive);
   start_size_scan(open_drive, library_changed);
-  start_shelf_library_sync(open_drive, library_changed);
+  start_shelf_library_sync(open_drive, [] {
+    // 盘架刚加入的自制程序需要重列网盘根目录，否则旧缓存会把它当成副本缺失。
+    {
+      std::lock_guard<std::mutex> lock(shelf_mu);
+      shelf_cache.reset();
+    }
+    library_changed();
+  });
   start_drive_usage_sync(open_drive, installed_game_dirs);
   start_shelf_feedback_sync(open_drive);
   PANPLAY_DEBUG("安装队列恢复完，开始接受连接");

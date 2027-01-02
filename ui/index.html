@@ -55,9 +55,22 @@
 
     <section class="library" id="library" aria-labelledby="library-title">
       <header class="library-head">
-        <div>
-          <h1 id="library-title">游戏库 <span class="count num" id="game-count"></span></h1>
-          <p class="lede" id="lede">正在读取网盘里的游戏…</p>
+        <div class="library-heading">
+          <div class="library-title-row">
+            <h1 id="library-title">游戏库 <span class="count num" id="game-count"></span></h1>
+            <label class="source-picker" hidden>
+              <span class="visually-hidden">来源</span>
+              <select id="source" autocomplete="off" aria-controls="shelf">
+                <option value="">全部来源</option>
+              </select>
+            </label>
+            <button type="button" class="shelf-refresh" id="shelf-refresh" aria-label="同步资源库" title="同步资源库">
+              <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M13.5 8a5.5 5.5 0 1 1-1.6-3.9"/><path d="M13.5 2.5v3h-3"/>
+              </svg>
+            </button>
+          </div>
+          <p class="lede" id="lede" role="status">正在读取网盘里的游戏…</p>
         </div>
         <div class="library-tools">
           <div class="filters" role="group" aria-label="筛选">
@@ -87,7 +100,7 @@
         </div>
       </header>
       <div class="shelf" id="shelf"></div>
-      <p class="empty" id="shelf-empty" hidden></p>
+      <p class="empty" id="shelf-empty" role="status" hidden></p>
       <p class="shelf-more" id="shelf-more" role="status" hidden></p>
       <div class="shelf-end" id="shelf-end" aria-hidden="true"></div>
     </section>

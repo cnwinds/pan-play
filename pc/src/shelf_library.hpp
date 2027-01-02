@@ -71,6 +71,14 @@ struct ShelfVariant {
   bool playable = true;
   std::string review_note;
   std::optional<ShelfPlan> plan;
+  // 只标识该格式来自哪个采集来源，不用来构造网盘或安装路径。
+  std::string source_id;
+};
+
+struct ShelfSource {
+  std::string id;
+  std::string name;
+  std::string kind;
 };
 
 // 商店里已经没有这款游戏的页面（下架了）时，盘架从资源站帖子里取的资料。cover 是图片地址。
@@ -104,6 +112,7 @@ struct ShelfGame {
   ShelfGameInfo info;
   std::vector<ShelfVariant> variants;
 
+  std::vector<std::string> formats_from(const std::string& source_id) const;
   bool homebrew() const { return kind == "homebrew"; }
   bool prefer_shelf_name() const {
     return !name.empty() && (homebrew() || info.name_origin == "custom" || info.name_origin == "post");
@@ -115,6 +124,7 @@ struct ShelfLibrary {
   // 盘架的转存目录；和盘游的游戏库目录不一样时设置页提示。
   std::string library_dir;
   std::vector<ShelfGame> games;
+  std::vector<ShelfSource> sources;
 
   const ShelfGame* find(const std::string& title_id) const;
   // 网盘里变体目录对应的那种格式（variant_format 给 exfat、folder、other），没有时为空指针。
@@ -141,7 +151,7 @@ std::string shelf_format_of(const std::string& variant_format);
 void start_shelf_library_sync(std::function<std::shared_ptr<panplay::DrivePlugin>()> open_drive,
                               std::function<void()> on_change);
 // 打开游戏库时调用：几分钟没看过就在后台看一次。
-void refresh_shelf_library_if_stale();
+void refresh_shelf_library_if_stale(bool manual = false);
 // 当前的资源库，从没读到过时为空指针。
 std::shared_ptr<const ShelfLibrary> shelf_library();
 // 自测用：直接换上一份资源库。

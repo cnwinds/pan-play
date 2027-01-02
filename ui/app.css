@@ -299,7 +299,16 @@ button:disabled { cursor: default; }
   margin-bottom: 1.75rem;
 }
 
+.library-heading { flex: 1 1 20rem; min-width: 0; }
+
+.library-title-row {
+  display: flex;
+  align-items: center;
+  gap: 0.8rem;
+}
+
 .library-head h1 {
+  flex: none;
   font-size: 1.9rem;
   font-weight: 800;
   line-height: 1.2;
@@ -400,7 +409,26 @@ button:disabled { cursor: default; }
   transform: rotate(-45deg);
 }
 
-.sort select {
+.source-picker { min-width: 0; max-width: 13rem; }
+.source-picker select { max-width: 100%; text-overflow: ellipsis; }
+
+.shelf-refresh {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 32px;
+  height: 32px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--deck);
+  color: var(--muted);
+}
+
+.shelf-refresh:hover:not(:disabled) { color: var(--text); border-color: var(--faint); }
+.shelf-refresh:disabled { color: var(--signal-hi); }
+.shelf-refresh[aria-busy="true"] svg { animation: spin 0.9s linear infinite; }
+
+.library-head select {
   height: 32px;
   padding: 0 2rem 0 0.85rem;
   border: 1px solid var(--line);
@@ -414,8 +442,8 @@ button:disabled { cursor: default; }
   cursor: pointer;
 }
 
-.sort select:hover { border-color: var(--faint); }
-.sort select:focus-visible { border-color: var(--signal); outline: none; }
+.library-head select:hover { border-color: var(--faint); }
+.library-head select:focus-visible { border-color: var(--signal); outline: none; }
 
 .shelf {
   display: grid;
@@ -2356,6 +2384,9 @@ body.drawer-open { overflow: hidden; }
   .search { order: 3; flex-basis: 100%; max-width: none; margin: 0 0 0.75rem; }
 
   .view { padding: 1.5rem 1rem 7rem; }
+  .library-title-row { gap: 0.5rem; }
+  .library-head h1 { font-size: 1.5rem; }
+  .library-head .count { font-size: 1.15rem; }
 
   .shelf {
     grid-template-columns: repeat(auto-fill, minmax(132px, 1fr));

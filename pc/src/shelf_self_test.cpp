@@ -570,6 +570,36 @@ const char* kHomebrewLibrary = R"({"version":2,"games":[
  {"title_id":"HBRW00002","kind":"homebrew","name":"封面不对","info":{"cover_file":"/盘游/../x.img"},"variants":[{"format":"folder"}]},
  {"title_id":"PPSA00032","kind":"别的种类","name":"不认识的 kind 当普通游戏","variants":[{"format":"exfat","surl":"1s32"}]}]})";
 
+int check_sources() {
+  const auto library = parse_shelf_library(R"({"version":2,
+    "sources":[{"id":"site-a","name":"同名","kind":"wp2468c"},{"id":"site-b","name":"同名","kind":"wp2468c"},
+      {"id":"share","name":"作者目录","kind":"baidu_share"},{"id":"empty","name":"待加入","kind":"baidu_share"},
+      {"id":"share","name":"重复"},{"id":":drive","name":"保留名称"}],
+    "games":[
+      {"title_id":"PPSA00001","variants":[{"format":"folder","source_id":"site-a","surl":"link-a"},
+        {"format":"unknown","source_id":"site-b","surl":"link-b"}]},
+      {"title_id":"DEMO00001","kind":"homebrew","variants":[{"source_id":"share","format":"pkg","surl":"extra"}]},
+      {"title_id":"DEMO00002","kind":"homebrew","variants":[{"format":"folder"}]},
+      {"title_id":"PPSA00002","info":{"source_name":"甲、乙"},"variants":[{"format":"pkg","surl":"link-c"}]},
+      {"title_id":"PPSA00003","variants":[{"format":"pkg","surl":"link-d"}]}
+    ]})", nullptr);
+  if (!library || library->games.size() != 5 || library->sources.size() != 7 ||
+      library->sources[3].id != "empty" || library->sources[3].kind != "baidu_share") {
+    return fail("已配置但暂无游戏的来源也应列出，重复和保留编号只处理一次");
+  }
+  const auto& games = library->games;
+  if (games[0].formats_from("site-a") != std::vector<std::string>{"folder"} ||
+      games[0].formats_from("site-b") != std::vector<std::string>{"other"} ||
+      !games[0].formats_from("site").empty() || !games[0].formats_from("empty").empty()) {
+    return fail("同名来源用完整来源编号区分，安装格式要按来源匹配");
+  }
+  if (games[1].formats_from("share") != std::vector<std::string>{"pkg"} ||
+      !games[1].variants.front().surl.empty() || !games[2].formats_from("share").empty() ||
+      games[2].formats_from(":manual").empty() || games[3].formats_from(":legacy:甲、乙").empty() ||
+      games[4].formats_from(":unknown").empty()) return fail("自制程序与旧版来源归类不正确");
+  return 0;
+}
+
 int check_homebrew() {
   std::string error;
   const auto library = parse_shelf_library(kHomebrewLibrary, &error);
@@ -667,6 +697,7 @@ int run_shelf_self_test() {
   if (const int firmware = check_firmware_layers()) return firmware;
   if (const int remote = check_remote_layers()) return remote;
   if (const int packages = check_packages()) return packages;
+  if (const int sources = check_sources()) return sources;
   if (const int homebrew = check_homebrew()) return homebrew;
   use_shelf_library(parse_shelf_library(kLibrary, nullptr));
   int result = check_transfer_and_room();

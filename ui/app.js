@@ -12,6 +12,8 @@ const lede = $("#lede");
 const search = $("#search");
 const filterButtons = document.querySelectorAll(".filter");
 const refineButtons = document.querySelectorAll("[data-refine]");
+const sourceSelect = $("#source");
+const shelfRefresh = $("#shelf-refresh");
 const sortSelect = $("#sort");
 const loginBox = $("#login-box");
 const loginText = $("#login-text");
@@ -51,13 +53,15 @@ const classificationText = { GAME_BUNDLE: "捆绑包", PREMIUM_EDITION: "高级�
 
 let games = [];
 let filter = "all";
+let sources = [];
+let refreshNote = "";
 // 筛选：cn 只看有中文的，multi 只看多人同屏的（都按商店资料），homebrew 只看盘架里添加的自制程序；
 // sortBy 为空时按网盘目录顺序；浏览器刷新时会恢复下拉框上次的选择，所以从下拉框取初值。
 const refine = { cn: false, multi: false, homebrew: false };
 let sortBy = sortSelect.value;
 let query = "";
 let searchTimer = 0;
-// 游戏库按页从服务器取：loaded 是已经取到的位置，total 是符合当前筛选的总数，counts 是整个游戏库的数量。
+// 游戏库按页从服务器取：loaded 是已经取到的位置，total 是符合当前筛选的总数，counts 是当前来源的数量。
 let loaded = 0;
 let total = 0;
 let counts = { all: 0, installed: 0, continue: 0, need_settings: false };
@@ -289,9 +293,28 @@ function paintArt(art, game) {
 
 /* 游戏库 */
 
+// 分页和自动刷新时保留选择。来源改名或增删时才更新选项，避免打断正在使用的下拉框。
+function updateSources(next = []) {
+  if (next.length === sources.length && next.every((s, i) =>
+    s.id === sources[i].id && s.name === sources[i].name && s.kind === sources[i].kind)) return;
+  const selected = sourceSelect.value;
+  sources = next;
+  const names = new Map();
+  for (const { name } of sources) names.set(name, (names.get(name) || 0) + 1);
+  const seen = new Map();
+  const options = sources.map(({ name, id }) => {
+    const n = (seen.get(name) || 0) + 1;
+    seen.set(name, n);
+    return new Option(names.get(name) > 1 || name === "全部来源" ? `${name}（${n}）` : name, id);
+  });
+  sourceSelect.replaceChildren(new Option("全部来源", ""), ...options);
+  sourceSelect.value = sources.some((s) => s.id === selected) ? selected : "";
+  sourceSelect.parentElement.hidden = !sources.length;
+}
+
 function renderCounts() {
   gameCount.textContent = counts.all ? String(counts.all) : "";
-  // 筛选按钮上的数量按整个游戏库算，不受搜索和「有中文」这类筛选影响。
+  // 筛选按钮上的数量按当前来源算，不受搜索和「有中文」这类筛选影响。
   const byFilter = {
     all: counts.all,
     installed: counts.installed,
@@ -303,7 +326,13 @@ function renderCounts() {
     if (slot) slot.textContent = counts.all ? String(byFilter[button.dataset.filter] ?? "") : "";
   }
   shelfEmpty.hidden = loaded > 0;
-  if (!counts.all) shelfEmpty.textContent = "游戏库目录里还没有游戏文件夹。";
+  const source = sources.find((item) => item.id === sourceSelect.value);
+  if (source && (query || filter !== "all" || refine.homebrew || refine.cn || refine.multi)) {
+    shelfEmpty.textContent = "此来源没有匹配的游戏。请清除搜索或筛选条件后再试。";
+  } else if (source?.kind === "baidu_share") {
+    shelfEmpty.textContent = `请在盘架的「${source.name}」中选择游戏，点击「加入网盘」。盘游同步资源库后，这里就会显示可安装的程序。`;
+  } else if (source) shelfEmpty.textContent = "此来源暂无游戏。请切换来源或稍后再试。";
+  else if (!counts.all) shelfEmpty.textContent = "游戏库目录里还没有游戏文件夹。";
   else if (query) shelfEmpty.textContent = `没有找到“${search.value.trim()}”。`;
   else if (refine.homebrew && !refine.cn && !refine.multi) shelfEmpty.textContent = "没有符合筛选的自制程序。在盘架里添加后会出现在这里。";
   else if (refine.cn || refine.multi) shelfEmpty.textContent = "没有符合筛选的游戏。商店资料还在补全时，稍后会多一些。";
@@ -336,6 +365,8 @@ async function fetchShelf({ reset = false, fresh = false, keep = false } = {}) {
   shelfMore.textContent = "正在加载更多…";
   const limit = reset && (fresh || keep) ? Math.max(loaded, pageSize()) : pageSize();
   const params = new URLSearchParams({ offset: reset ? 0 : loaded, limit });
+  const sourceId = sourceSelect.value;
+  if (sourceId) params.set("source", sourceId);
   if (filter !== "all") params.set("filter", filter);
   if (query) params.set("q", query);
   if (refine.cn) params.set("cn", "1");
@@ -346,6 +377,9 @@ async function fetchShelf({ reset = false, fresh = false, keep = false } = {}) {
   try {
     const data = await api("/api/games?" + params);
     if (token !== pageToken) return;
+    updateSources(data.sources);
+    // 选中的来源已被删除。丢弃旧来源这一页，从「全部来源」的第一页重新取。
+    if (sourceId !== sourceSelect.value) return fetchShelf({ reset: true });
     const page = data.games || [];
     for (const game of page) syncGameState(game);
     // 格子整个换掉后，手柄焦点和关详情时要回到的格子都换到同一款游戏的新格子上。
@@ -475,6 +509,10 @@ function paintTile(game) {
 
 function updateLede() {
   lede.replaceChildren();
+  if (refreshNote) {
+    lede.textContent = refreshNote;
+    return;
+  }
   if (counts.all && counts.need_settings) {
     const go = el("button", "", "到设置里填写存放位置");
     go.type = "button";
@@ -1397,7 +1435,8 @@ function buildConfirm() {
 function openDetail(game, opener) {
   closeDetail();
   // 切换格式会改写详情的路径。保留列表里的游戏根目录，下次打开再按最新副本选格式。
-  if (game.kind === "homebrew") game = { ...game };
+  const preferPublished = game.kind === "homebrew" || Boolean(game.source_formats?.length);
+  if (preferPublished) game = { ...game };
   detailOverlay.hidden = false;
   document.body.classList.add("drawer-open");
   detailBody.replaceChildren();
@@ -1675,13 +1714,15 @@ function openDetail(game, opener) {
     loadCached();
     reload();
   };
-  // 从游戏目录打开时，优先选已安装格式。自制程序再看盘架标注的网盘副本，最后按服务端排序。
+  // 默认选已安装格式，其次选自制程序的网盘副本或当前来源的格式。用户已选定的格式保持不变。
   const pickVariant = () => {
     const variants = game.variants || [];
     if (!variants.length || variants.some((item) => item.path === game.path)) return false;
     const installed = variants.find((item) => item.format === game.installed_variant && game.installed_variant);
     const published = game.kind === "homebrew" && variants.find((item) => !item.remote && item.format === game.shelf_format);
-    switchVariant((installed || published || variants[0]).path);
+    const fromSource = variants.filter((item) => game.source_formats?.includes(item.format));
+    const preferred = fromSource.find((item) => item.alive !== false) || fromSource[0];
+    switchVariant((installed || published || preferred || variants[0]).path);
     return true;
   };
   const paintVariants = (busy) => {
@@ -1952,7 +1993,7 @@ function openDetail(game, opener) {
       show("settings", "target");
       return;
     }
-    if (!archivesRead && (["install", "update"].includes(game.state) || (game.kind === "homebrew" && game.state === "continue"))) {
+    if (!archivesRead && (["install", "update"].includes(game.state) || (preferPublished && game.state === "continue"))) {
       waitingLayers = true;
       paint();
       return;
@@ -2138,7 +2179,7 @@ function openDetail(game, opener) {
   const loadCached = () => api("/api/game", { path: game.path, cached: true }).then((data) => {
     if (!detail || detail.game !== game || archivesRead || data.path !== game.path) return;
     // 盘架换版后，缓存可能只剩旧格式。提前切换路径会丢掉正在请求的实时目录。
-    if (data.kind === "homebrew" && data.path === data.game_dir && data.variants?.length) return;
+    if ((preferPublished || data.kind === "homebrew") && data.path === data.game_dir && data.variants?.length) return;
     Object.assign(game, data);
     if (pickVariant()) return;
     paint();
@@ -3131,6 +3172,31 @@ for (const button of refineButtons) {
     reloadShelf();
   });
 }
+
+sourceSelect.addEventListener("change", reloadShelf);
+
+shelfRefresh.addEventListener("click", async () => {
+  shelfRefresh.disabled = true;
+  shelfRefresh.setAttribute("aria-busy", "true");
+  refreshNote = "正在请求同步资源库…";
+  updateLede();
+  try {
+    await api("/api/shelf-library/refresh", {});
+    refreshNote = "已请求同步资源库，请稍后查看。";
+    updateLede();
+    await fetchShelf({ reset: true, fresh: true });
+  } catch (error) {
+    refreshNote = "刷新失败，请稍后重试。";
+    updateLede();
+  } finally {
+    shelfRefresh.removeAttribute("aria-busy");
+    window.setTimeout(() => {
+      shelfRefresh.disabled = false;
+      refreshNote = "";
+      updateLede();
+    }, 5000);
+  }
+});
 
 sortSelect.addEventListener("change", () => {
   sortBy = sortSelect.value;
