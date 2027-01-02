@@ -1396,6 +1396,8 @@ function buildConfirm() {
 
 function openDetail(game, opener) {
   closeDetail();
+  // 切换格式会改写详情的路径。保留列表里的游戏根目录，下次打开再按最新副本选格式。
+  if (game.kind === "homebrew") game = { ...game };
   detailOverlay.hidden = false;
   document.body.classList.add("drawer-open");
   detailBody.replaceChildren();
@@ -1658,7 +1660,9 @@ function openDetail(game, opener) {
   const switchVariant = (path) => {
     if (path === game.path) return;
     game.path = path;
-    game.variant = (game.variants || []).find((item) => item.path === path)?.format ?? "";
+    const selected = (game.variants || []).find((item) => item.path === path);
+    game.variant = selected?.format ?? "";
+    game.remote = Boolean(selected?.remote);
     for (const field of ["layers", "review", "other_review", "fingerprint", "resume", "console"]) delete game[field];
     game.formats = "";
     game.archive_bytes = 0;
@@ -1671,7 +1675,7 @@ function openDetail(game, opener) {
     loadCached();
     reload();
   };
-  // 打开的是游戏目录本身、它又按格式分了：默认打开主机上装着的那种，没装就按文件夹、ZSTD、exFAT、其他的顺序取第一个（服务端排好了）。
+  // 从游戏目录打开时，优先选已安装格式。自制程序再看盘架标注的网盘副本，最后按服务端排序。
   const pickVariant = () => {
     const variants = game.variants || [];
     if (!variants.length || variants.some((item) => item.path === game.path)) return false;
@@ -1948,7 +1952,7 @@ function openDetail(game, opener) {
       show("settings", "target");
       return;
     }
-    if (!archivesRead && ["install", "update"].includes(game.state)) {
+    if (!archivesRead && (["install", "update"].includes(game.state) || (game.kind === "homebrew" && game.state === "continue"))) {
       waitingLayers = true;
       paint();
       return;
@@ -2133,6 +2137,8 @@ function openDetail(game, opener) {
   // 实时列网盘目录、连主机要慢一些，读到了再换上。实时的先到了就不用缓存的。
   const loadCached = () => api("/api/game", { path: game.path, cached: true }).then((data) => {
     if (!detail || detail.game !== game || archivesRead || data.path !== game.path) return;
+    // 盘架换版后，缓存可能只剩旧格式。提前切换路径会丢掉正在请求的实时目录。
+    if (data.kind === "homebrew" && data.path === data.game_dir && data.variants?.length) return;
     Object.assign(game, data);
     if (pickVariant()) return;
     paint();

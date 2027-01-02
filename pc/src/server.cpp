@@ -648,10 +648,11 @@ std::string game_meta_fields(const std::string& name, const std::string& title_i
             "\",\"variant_label\":\"" + panplay::json_escape(shelf->info.variant_label) + "\"";
     if (shelf->variants.size() == 1) {
       json += ",\"shelf_format\":\"" + panplay::json_escape(shelf->variants.front().format) + "\"";
-#if !defined(PANPLAY_PS5)
-      if (shelf->variants.front().format == "pkg") json += ",\"pkg_requires_console\":true";
-#endif
     }
+#if !defined(PANPLAY_PS5)
+    // 网盘还可能有资源库未列出的格式，界面根据当前选中的格式决定是否提示。
+    json += ",\"pkg_requires_console\":true";
+#endif
   }
   return json + store_meta_fields(meta, detail);
 }
