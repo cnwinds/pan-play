@@ -44,10 +44,11 @@ std::string shell_quoted(const std::filesystem::path& path) { return "\"" + path
 
 // 用 RAR 命令行生成测试压缩包：Windows 上是 WinRAR，其他平台是 PATH 里的 rar，也可以用 PANPLAY_RAR 指定。
 bool run_rar(const std::string& args) {
-#if defined(_WIN32)
-  const std::string command = "\"\"C:\\Program Files\\WinRAR\\Rar.exe\" " + args + "\"";
-#else
   const char* custom = std::getenv("PANPLAY_RAR");
+#if defined(_WIN32)
+  const std::string program = custom != nullptr && *custom != 0 ? custom : "C:\\Program Files\\WinRAR\\Rar.exe";
+  const std::string command = "\"\"" + program + "\" " + args + "\"";
+#else
   const std::string command = std::string("\"") + (custom != nullptr && *custom != 0 ? custom : "rar") + "\" " + args;
 #endif
   return std::system(command.c_str()) == 0;
