@@ -100,7 +100,11 @@ void read_directory_shares(const panplay::Json& doc, ShelfLibrary& library) {
 }
 
 // 本机核实的编号只关联同一转存目录和同一文件修订。盘架发布的正式条目优先。
-using CopyIds = std::map<std::string, std::string>;
+struct DirectoryCopy {
+  std::string serial;
+  bool isolated = false;
+};
+using CopyIds = std::map<std::string, DirectoryCopy>;
 
 std::filesystem::path copies_path() { return panplay::app_data_dir() / "directory-copies.json"; }
 
@@ -114,7 +118,9 @@ CopyIds read_copies(const std::string& root) {
   const auto* rows = doc.get("copies");
   if (doc.str("root") == root && rows) {
     for (const auto& row : rows->array) {
-      if (valid_hex_id(row.str("id")) && valid_serial(row.str("serial"))) ids[row.str("id")] = row.str("serial");
+      if (valid_hex_id(row.str("id")) && valid_serial(row.str("serial"))) {
+        ids[row.str("id")] = {row.str("serial"), row.boolean_or("isolated", false)};
+      }
     }
   }
   return ids;
@@ -124,10 +130,13 @@ void apply_copies(ShelfLibrary& library, const CopyIds& ids) {
   for (auto& share : library.directory_shares) {
     for (auto& item : share.items) {
       const auto it = ids.find(item.id);
-      if (!item.serial.empty() || it == ids.end() || library.find(it->second)) continue;
-      item.serial = it->second;
+      if (!item.serial.empty() || it == ids.end()) continue;
+      const auto& copy = it->second;
+      if (!copy.isolated && library.find(copy.serial)) continue;
+      item.serial = copy.serial;
+      item.isolated = copy.isolated;
       ShelfGame game;
-      game.title_id = item.serial;
+      game.title_id = item.copy_key();
       game.kind = "homebrew";
       game.name = item.name;
       game.info.name_origin = "directory";
@@ -240,7 +249,7 @@ std::size_t ShelfLibrary::game_count() const {
   for (const auto& share : directory_shares) {
     for (const auto& item : share.items) {
       groups.insert(item.group);
-      if (!item.serial.empty()) copies.insert(item.serial);
+      if (!item.serial.empty()) copies.insert(item.copy_key());
     }
   }
   return games.size() - copies.size() + groups.size();
@@ -260,15 +269,19 @@ const DirectoryItem* ShelfLibrary::directory_item(const std::string& path, const
   return nullptr;
 }
 
-void remember_directory_copy(const DirectoryItem& item, const std::string& serial, const std::string& root) {
+void remember_directory_copy(const DirectoryItem& item, const std::string& serial, const std::string& root,
+                             bool isolated) {
   if (!valid_serial(serial) || !valid_hex_id(item.id)) return;
   std::lock_guard<std::mutex> lock(mu);
   auto ids = read_copies(root);
-  for (auto it = ids.begin(); it != ids.end();) {
-    if (it->second == serial) it = ids.erase(it);
-    else ++it;
+  // 裸编号目录只能关联一份，带版本标识的同号副本互不替换。
+  if (!isolated) {
+    for (auto it = ids.begin(); it != ids.end();) {
+      if (!it->second.isolated && it->second.serial == serial) it = ids.erase(it);
+      else ++it;
+    }
   }
-  ids[item.id] = serial;
+  ids[item.id] = {serial, isolated};
   if (current && current->library_dir == root) {
     auto next = std::make_shared<ShelfLibrary>(*current);
     apply_copies(*next, ids);
@@ -282,8 +295,10 @@ void remember_directory_copy(const DirectoryItem& item, const std::string& seria
   std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
   out << "{\"root\":\"" << panplay::json_escape(root) << "\",\"copies\":[";
   bool first = true;
-  for (const auto& [id, code] : ids) {
-    out << (first ? "" : ",") << "{\"id\":\"" << id << "\",\"serial\":\"" << code << "\"}";
+  for (const auto& [id, copy] : ids) {
+    out << (first ? "" : ",") << "{\"id\":\"" << id << "\",\"serial\":\"" << copy.serial << "\"";
+    if (copy.isolated) out << ",\"isolated\":true";
+    out << "}";
     first = false;
   }
   out << "]}";

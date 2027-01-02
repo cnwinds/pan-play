@@ -2159,7 +2159,60 @@ int homebrew_install_on(InstallSink& raw, const std::string& label) {
   return 0;
 }
 
+int same_title_test() {
+  const std::string suffix = "-pp-" + std::string(32, 'a');
+  const std::string serial = "DEMO00520";
+  const std::string key = serial + suffix;
+  const std::string other = serial + "-pp-" + std::string(32, 'b');
+  if (game_key(key) != key || find_title_id(key) != serial || game_key("PPSA00520" + suffix) != "PPSA00520" + suffix ||
+      find_title_id("PPSA00520" + suffix) != "PPSA00520" || game_key("PPSA00520-pp-short") != "PPSA00520") {
+    return fail("独立副本的目录名和主机编号识别错误");
+  }
+  for (const auto& invalid : {key + "0", key.substr(0, key.size() - 1), key.substr(0, key.size() - 1) + "A",
+                              "demo00520" + suffix, "DEMO0052O" + suffix, "PANP00001" + suffix}) {
+    if (!game_key(invalid).empty() || !find_title_id(invalid).empty()) return fail("误认独立副本：" + invalid);
+  }
+  for (const auto& own : {std::string("PPSA00520"), std::string("ppsa00520"), "PPSA00520" + suffix}) {
+    if (!is_title_folder(own, "PPSA00520")) return fail("没认出同编号的安装目录：" + own);
+  }
+  for (const auto& foreign : {std::string("PPSA00520-app"), std::string("PPSA00520 备份"), std::string("Game PPSA00520"),
+                              std::string("PPSA00521"), "PPSA00521" + suffix, std::string()}) {
+    if (is_title_folder(foreign, "PPSA00520")) return fail("把别的目录当成了同编号的安装：" + foreign);
+  }
+
+  FakeDrive drive;
+  MemorySink sink;
+  InstallRequest request;
+  const auto source = [](const std::string& folder) { return "/apps/panplay/" + folder + "/@folder"; };
+  const auto journal = [&](const std::string& folder) {
+    return request.dest_prefix + "/.panplay-staging/" + folder + "/.panplay-journal.jsonl";
+  };
+  for (const auto& folder : {serial, key, other}) {
+    request.source_dir = source(folder);
+    add_homebrew_folder(drive, request.source_dir, 1);
+    if (folder == other) request.stop_after_output_bytes = 6000;
+    const auto result = install_game(drive, sink, request);
+    if (folder == other) {
+      if (result.status != "interrupted" || !sink.files.count(journal(other))) return fail("同编号副本没有独立暂存");
+      continue;
+    }
+    if (result.status != "installed") return fail("同编号副本未装入独立目录：" + result.message);
+    const auto& marker = sink.files[request.dest_prefix + "/" + folder + "/.panplay-done.json"].bytes;
+    if (std::string(marker.begin(), marker.end()).find(R"("title_id":"DEMO00520")") == std::string::npos) {
+      return fail("完成标记未记录真实编号");
+    }
+  }
+  if (!uninstall_game(sink, request.dest_prefix, source(key)).empty() ||
+      installed_variant(sink, request.dest_prefix, source(key)) || !sink.files.count(journal(other)) ||
+      !install_current(sink, request.dest_prefix, source(serial), homebrew_sets(drive, source(serial))) ||
+      !sink.files.count(request.dest_prefix + "/" + serial + "/eboot.bin")) {
+    return fail("删除独立副本时影响了同编号游戏或未完成的安装");
+  }
+  return 0;
+}
+
 int homebrew_test() {
+  if (const int code = same_title_test()) return code;
   // find_title_id：PPSA / CUSA 照旧在任意位置找；整个名字是 4 个字母加 5 位数字时也认，别的前缀不在任意位置找。
   const std::pair<const char*, const char*> titles[] = {
       {"PPSA93339", "PPSA93339"}, {"hbrw00001", "HBRW00001"}, {"Game PPSA00001", "PPSA00001"}, {"x_cusa01234_y", "CUSA01234"},
@@ -2167,6 +2220,7 @@ int homebrew_test() {
       {"HBRW00A01", ""},          {"", ""},                   {"自制程序", ""},
   };
   for (const auto& [name, want] : titles) {
+    if (game_key(name) != want) return fail(std::string("原游戏目录识别错误：") + name);
     if (find_title_id(name) != want) return fail(std::string("find_title_id(\"") + name + "\") 应该是 \"" + want + "\"，实际是 \"" + find_title_id(name) + "\"");
   }
   if (install_folder_name("/apps/panplay/hbrw00001/@folder") != "HBRW00001") return fail("自制程序装到了别的文件夹");

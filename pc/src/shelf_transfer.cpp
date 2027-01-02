@@ -128,7 +128,9 @@ RoomResult make_room(panplay::DrivePlugin& drive, const AppSettings& settings, c
     if (!folder.is_dir) continue;
     const std::string dir = folder.path.empty() ? panplay::join_storage_path(settings.library_path(), folder.name) : folder.path;
     const auto sizes = sizes_of(drive, key, dir);
-    const ShelfGame* game = library.find(panplay::find_title_id(folder.name));
+    const auto copy_key = panplay::game_key(folder.name);
+    // 独立副本没有整包分享可恢复，不能借同编号游戏的链接判断它可以移出。
+    const ShelfGame* game = copy_key == panplay::find_title_id(folder.name) ? library.find(copy_key) : nullptr;
     for (const auto& size : sizes) {
       area += size.bytes;
       // 只退资源库里有这种格式、能再转回来的（没有分享链接的转不回来，自制程序就是）；没分格式的旧目录、自己放的、
@@ -307,8 +309,8 @@ PrepareResult prepare_directory_on_drive(panplay::DrivePlugin& drive, const AppS
       return out;
     }
     for (const auto& dir : folders) {
-      if (panplay::find_title_id(dir.name) != item->serial) continue;
-      out.error = "网盘已有这个程序，请刷新列表后从详情安装";
+      if (panplay::game_key(dir.name) != item->copy_key()) continue;
+      out.error = "网盘已有这个版本，请刷新列表后从详情安装";
       out.retryable = false;
       return out;
     }
@@ -320,27 +322,29 @@ PrepareResult prepare_directory_on_drive(panplay::DrivePlugin& drive, const AppS
     if (!out.error.empty() || cancel.cancelled()) return out;
   }
   say("正在转存「" + item->name + "」并核对游戏编号…");
-  const auto check = [&](const std::string& serial) -> std::string {
+  const auto check = [&](const std::string& serial, bool& isolated) -> std::string {
     // 等候转存时可能同步到另一份清单，不能用新的来源或另一个包继续安装。
     const auto latest = shelf_library();
     const DirectoryShare* owner = nullptr;
     const auto* selected = latest ? latest->directory_item(path, &owner) : nullptr;
     if (!selected || selected->source_id != item->source_id || owner->surl != share->surl ||
-        selected->file_id != item->file_id || selected->format != item->format || latest->library_dir != root) {
+        selected->file_id != item->file_id || selected->format != item->format || latest->library_dir != root ||
+        selected->size != item->size || selected->filename != item->filename || selected->md5 != item->md5 ||
+        selected->copy_key() != item->copy_key() || (!selected->serial.empty() && selected->serial != serial)) {
       return "来源或版本已变化，请刷新后重新选择";
     }
-    if ((!item->serial.empty() && item->serial != serial) || (latest->find(serial) && selected->serial != serial)) {
-      return "编号 " + serial + " 与资源库中其他游戏冲突，已停止安装";
-    }
+    const auto known = selected->copy_key();
+    isolated = known.empty() ? latest->find(serial) != nullptr : known != serial;
     return conflict ? conflict(serial) : "";
   };
-  const auto serial = transfer_directory_item(drive, root, share->surl, share->pwd, *item, cancel, check, &out.error);
-  if (serial.empty()) {
+  const auto copy_key = transfer_directory_item(drive, root, share->surl, share->pwd, *item, cancel, check, &out.error);
+  if (copy_key.empty()) {
     if (!cancel.cancelled() && out.error.empty()) out.error = "未取得有效的程序编号";
     return out;
   }
-  remember_directory_copy(*item, serial, root);
-  path = panplay::join_storage_path(panplay::join_storage_path(root, serial), shelf_variant_dir(item->format));
+  const auto serial = panplay::find_title_id(copy_key);
+  remember_directory_copy(*item, serial, root, copy_key != serial);
+  path = panplay::join_storage_path(panplay::join_storage_path(root, copy_key), shelf_variant_dir(item->format));
   forget_game_detail(path);
   out.transferred = true;
   return out;
@@ -361,7 +365,14 @@ PrepareResult prepare_on_drive(panplay::DrivePlugin& drive, const AppSettings& s
   }
   const std::string game_dir = panplay::game_dir_of(path);
   const auto library = shelf_library();
-  const ShelfGame* game = library ? library->find(panplay::find_title_id(folder_name(game_dir))) : nullptr;
+  const auto name = folder_name(game_dir);
+  const auto copy_key = panplay::game_key(name);
+  if (copy_key != panplay::find_title_id(name)) {
+    out.error = "网盘里没有这个版本，请刷新列表后从原来源重新选择";
+    out.retryable = false;
+    return out;
+  }
+  const ShelfGame* game = library ? library->find(copy_key) : nullptr;
   const ShelfVariant* variant = game && path != game_dir ? shelf_variant(*game, panplay::variant_format(path)) : nullptr;
   if (!variant) {
     out.error = game ? "先选一种格式再装" : "网盘里没有这个游戏，盘架资源库里也没有";

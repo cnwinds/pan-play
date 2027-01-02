@@ -80,6 +80,9 @@ struct DirectoryItem {
   std::string id, group, source_id, file_id, name, filename, format, md5, hint_serial, variant, serial;
   std::int64_t size = 0;
   bool archived = false;
+  bool isolated = false;
+
+  std::string copy_key() const { return isolated && !serial.empty() ? serial + "-pp-" + id : serial; }
 };
 
 struct DirectoryShare {
@@ -153,7 +156,8 @@ struct ShelfLibrary {
 std::string shelf_root(std::string path);
 
 // 仅在已核对真实包编号且单项转存成功后登记，供重启和后续同步复用。
-void remember_directory_copy(const DirectoryItem& item, const std::string& serial, const std::string& root);
+void remember_directory_copy(const DirectoryItem& item, const std::string& serial, const std::string& root,
+                             bool isolated = false);
 std::shared_ptr<ShelfLibrary> parse_shelf_library(const std::string& text, std::string* error);
 
 // 这种格式的完整编排：资源库里是旧格式、本来就带着时直接用；只有摘要时到网盘 /盘游/编排/<编号>/<surl>.json 取，

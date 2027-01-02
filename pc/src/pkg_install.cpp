@@ -3,7 +3,9 @@
 #include "pkg_server.hpp"
 #include "ps5_appinst.hpp"
 
+#include "panplay/app_paths.hpp"
 #include "panplay/download.hpp"
+#include "panplay/json.hpp"
 #include "panplay/library.hpp"
 #include "panplay/trace.hpp"
 
@@ -18,6 +20,9 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <mutex>
+#include <set>
+#include <sstream>
 #include <thread>
 #include <tuple>
 
@@ -264,7 +269,51 @@ std::string move_file(const fs::path& from, const fs::path& to) {
   return "";
 }
 
+std::mutex handoff_mu;
+
+fs::path handoff_file() { return panplay::app_data_dir() / "console-handoffs.json"; }
+
+std::set<std::string> read_handoffs() {
+  std::set<std::string> folders;
+  std::ifstream in(handoff_file(), std::ios::binary);
+  std::stringstream text;
+  text << in.rdbuf();
+  const panplay::Json json = panplay::Json::parse(text.str(), nullptr);
+  if (const panplay::Json* list = json.get("folders")) {
+    for (const auto& item : list->array) {
+      if (!item.text.empty()) folders.insert(item.text);
+    }
+  }
+  return folders;
+}
+
+void write_handoffs(const std::set<std::string>& folders) {
+  std::string json = "{\"folders\":[";
+  for (const auto& folder : folders) json += std::string(json.back() == '[' ? "" : ",") + "\"" + panplay::json_escape(folder) + "\"";
+  std::ofstream out(handoff_file(), std::ios::binary | std::ios::trunc);
+  out << json << "]}";
+  if (!out.flush()) panplay::log_warn("记不下正在交给主机安装的游戏，中断后可能要先在主机上删掉它才能重装");
+}
+
 }  // namespace
+
+void remember_console_handoff(const std::string& folder) {
+  if (folder.empty()) return;
+  std::lock_guard<std::mutex> lock(handoff_mu);
+  auto folders = read_handoffs();
+  if (folders.insert(folder).second) write_handoffs(folders);
+}
+
+bool has_console_handoff(const std::string& folder) {
+  std::lock_guard<std::mutex> lock(handoff_mu);
+  return !folder.empty() && read_handoffs().count(folder) != 0;
+}
+
+void forget_console_handoff(const std::string& folder) {
+  std::lock_guard<std::mutex> lock(handoff_mu);
+  auto folders = read_handoffs();
+  if (folders.erase(folder) != 0) write_handoffs(folders);
+}
 
 std::string check_package_header(const std::uint8_t* bytes, std::size_t size) {
   if (size < 4) return "文件太短，不是安装包";
@@ -478,6 +527,7 @@ panplay::InstallResult install_pkg_game(std::shared_ptr<panplay::DrivePlugin> dr
       const std::string url =
           serve_package(drive_package_source(drive, part, request.cancel, request.download), part.name, &serve_error);
       if (url.empty()) return {serve_error, true};
+      if (step.role == "main") remember_console_handoff(folder);
       panplay::log_info("把网盘里的 " + part.name + "（" + megabytes(part.size) + "）交给主机安装");
       std::string id;
       const Waited waited = install_and_wait(
@@ -525,6 +575,7 @@ panplay::InstallResult install_pkg_game(std::shared_ptr<panplay::DrivePlugin> dr
         const std::string url = serve_package(local_package_source(file.path.u8string(), file.size), name, &serve_error);
         if (url.empty()) return {serve_error, true};
         const std::string count = found > 1 ? "（" + std::to_string(installed + 1) + "/" + std::to_string(found) + "）" : "";
+        if (step.role == "main") remember_console_handoff(folder);
         panplay::log_info("把压缩包里的 " + file.rel + "（" + megabytes(file.size) + "）交给主机安装");
         std::string id;
         const Waited waited = install_and_wait(
@@ -642,6 +693,8 @@ panplay::InstallResult install_pkg_game(std::shared_ptr<panplay::DrivePlugin> dr
     base += bytes_of(step.set);
     finished[i] = true;
     if (const std::string error = write_marker(); !error.empty()) return fail({"写完成标记失败：" + error, true});
+    // 有完成标记就认得出是自己装的了。
+    if (step.role == "main") forget_console_handoff(folder);
   }
   clean_area();
   result.status = "installed";
@@ -712,6 +765,20 @@ int run_pkg_install_self_test() {
       planned[3].role != "backport" || planned[3].set.format != "files") {
     return fail("照编排排的顺序不对");
   }
+
+  const std::string copy = "DEMO00520-pp-" + std::string(32, 'a');
+  forget_console_handoff(copy);
+  forget_console_handoff("DEMO00520");
+  if (has_console_handoff(copy) || has_console_handoff("")) return fail("没交给主机的也算交过");
+  remember_console_handoff(copy);
+  remember_console_handoff(copy);
+  remember_console_handoff("");
+  if (!has_console_handoff(copy) || has_console_handoff("DEMO00520")) return fail("交给主机的记录没按副本分开");
+  remember_console_handoff("DEMO00520");
+  forget_console_handoff(copy);
+  if (has_console_handoff(copy) || !has_console_handoff("DEMO00520")) return fail("清交接记录时影响了别的副本");
+  forget_console_handoff("DEMO00520");
+  if (has_console_handoff("DEMO00520")) return fail("交接记录没清掉");
   std::cout << "fPKG 安装自测通过\n";
   return 0;
 }

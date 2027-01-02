@@ -29,7 +29,13 @@ struct GameVariant {
 };
 
 std::string join_storage_path(std::string prefix, const std::string& relative);
+// 游戏库和安装目录用的标识。同编号的独立副本保留 -pp-<条目编号>，其余与 find_title_id 一致。
+std::string game_key(const std::string& name);
+// 包内和主机使用的真实编号，始终不带副本后缀。
 std::string find_title_id(const std::string& name);
+// 名字正好是盘游给这个编号用的安装目录（编号本身或独立副本标识，不分大小写）。
+// 别的工具放的「PPSA00520-app」、备份目录只是名字里带编号，不算。
+bool is_title_folder(const std::string& name, const std::string& serial);
 bool is_variant_dir(const std::string& name);
 // 变体目录的格式（"@exfat" → "exfat"），不是变体目录时为空。
 std::string variant_format(const std::string& path);

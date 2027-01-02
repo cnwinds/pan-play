@@ -15,6 +15,7 @@
 #include <iostream>
 #include <map>
 #include <set>
+#include <sstream>
 
 namespace {
 
@@ -605,6 +606,61 @@ int check_directory_catalog() {
   return 0;
 }
 
+int check_isolated_directory_copy() {
+  const std::string doc = R"({"version":2,"library_dir":"/lib","sources":[{"id":"site","name":"网站","kind":"wp2468c"},{"id":"sub","name":"目录","kind":"baidu_share"}],
+    "games":[{"title_id":"PPSA00520","name":"游戏 A","variants":[{"format":"folder","source_id":"site","surl":"1demo"}]}],
+    "directory_shares":[{"source_id":"sub","surl":"5demo","items":[
+      {"id":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","group":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","name":"大金刚","filename":"大金刚","format":"folder","size":1000,"file_id":"73"},
+      {"id":"cccccccccccccccccccccccccccccccc","group":"dddddddddddddddddddddddddddddddd","name":"另一份","filename":"另一份","format":"folder","size":1000,"file_id":"74"}]}]})";
+  const auto saved = shelf_library();
+  auto library = parse_shelf_library(doc, nullptr);
+  if (!library || !library->find("PPSA00520") || library->directory_shares.size() != 1 ||
+      library->directory_shares[0].items.size() != 2) {
+    return fail("同编号冲突样例资源库解析失败");
+  }
+  use_shelf_library(library);
+  const auto& first = library->directory_shares[0].items[0];
+  const auto& second = library->directory_shares[0].items[1];
+  remember_directory_copy(first, "PPSA00520", "/lib", true);
+  remember_directory_copy(second, "PPSA00520", "/lib", true);
+  const auto indexed = shelf_library();
+  const std::string key = "PPSA00520-pp-" + first.id;
+  const std::string other = "PPSA00520-pp-" + second.id;
+  const auto* original = indexed ? indexed->find("PPSA00520") : nullptr;
+  const auto* isolated = indexed ? indexed->find(key) : nullptr;
+  const auto* extra = indexed ? indexed->find(other) : nullptr;
+  const auto* kept = indexed ? indexed->directory_item(":directory:" + first.id) : nullptr;
+  const auto* kept_other = indexed ? indexed->directory_item(":directory:" + second.id) : nullptr;
+  if (!original || original->name != "游戏 A" || !isolated || isolated->name != "大金刚" || !extra || extra->name != "另一份" ||
+      !kept || !kept->isolated || kept->serial != "PPSA00520" || kept->copy_key() != key ||
+      !kept_other || !kept_other->isolated || kept_other->copy_key() != other || indexed->game_count() != 3) {
+    use_shelf_library(saved);
+    return fail("资源库已有同编号游戏时，目录副本没有分开登记");
+  }
+  {
+    std::ifstream copies(panplay::app_data_dir() / "directory-copies.json", std::ios::binary);
+    std::stringstream text;
+    text << copies.rdbuf();
+    if (text.str().find("\"isolated\":true") == std::string::npos || text.str().find(first.id) == std::string::npos ||
+        text.str().find(second.id) == std::string::npos) {
+      use_shelf_library(saved);
+      return fail("独立副本没有写入本机副本记录");
+    }
+  }
+  auto again = parse_shelf_library(doc, nullptr);
+  use_shelf_library(again);
+  remember_directory_copy(again->directory_shares[0].items[0], "PPSA00520", "/lib", false);
+  const auto skipped = shelf_library();
+  const auto* bare = skipped ? skipped->directory_item(":directory:" + first.id) : nullptr;
+  if (!skipped || !skipped->find("PPSA00520") || skipped->find("PPSA00520")->name != "游戏 A" || skipped->find(key) ||
+      !bare || !bare->serial.empty()) {
+    use_shelf_library(saved);
+    return fail("未隔离的同编号副本不应覆盖资源库里的原游戏");
+  }
+  use_shelf_library(saved);
+  return 0;
+}
+
 int check_sources() {
   const auto library = parse_shelf_library(R"({"version":2,
     "sources":[{"id":"site-a","name":"同名","kind":"wp2468c"},{"id":"site-b","name":"同名","kind":"wp2468c"},
@@ -737,6 +793,7 @@ int run_shelf_self_test() {
   if (const int packages = check_packages()) return packages;
   if (const int sources = check_sources()) return sources;
   if (const int directory = check_directory_catalog()) return directory;
+  if (const int isolated = check_isolated_directory_copy()) return isolated;
   if (const int homebrew = check_homebrew()) return homebrew;
   use_shelf_library(parse_shelf_library(kLibrary, nullptr));
   int result = check_transfer_and_room();

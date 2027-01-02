@@ -462,12 +462,11 @@ std::string variant_label(const std::string& variant) {
   return "「" + variant + "」版";
 }
 
-// 游戏在主机上的目录名：有 Title ID 用它，没有用网盘目录名。不能用时返回空。
-// 同一款游戏的几种格式装到同一个文件夹，同时只能装一种。
+// 同编号的独立副本各用自己的安装和暂存目录。一个副本的几种格式仍共用一个目录。
 std::string install_folder(const std::string& source_dir) {
   const std::string folder_name = base_name(game_dir_of(source_dir));
-  const std::string title_id = find_title_id(folder_name);
-  const std::string folder = title_id.empty() ? folder_name : title_id;
+  const std::string key = game_key(folder_name);
+  const std::string folder = key.empty() ? folder_name : key;
   if (folder.empty() || folder == "." || folder == ".." || folder.find(':') != std::string::npos) return "";
   return folder;
 }

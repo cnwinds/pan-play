@@ -652,7 +652,7 @@ async function directoryAction(entry, row) {
   if (!item) return openDetail(game, action);
   if (!isDirectoryPath(item.path)) {
     return openDetail({
-      ...entry.game, path: item.path, name: item.serial || entry.game.name, title_id: item.serial,
+      ...entry.game, path: item.path, name: item.folder || item.serial || entry.game.name, title_id: item.serial,
       state: item.state, on_drive: item.on_drive, variant: item.format, shelf_format: item.format, archive_bytes: item.size,
       variant_label: item.variant, pkg_requires_console: item.pkg_requires_console,
     }, action);
@@ -693,7 +693,9 @@ const sharedMetaFields = [
 ];
 
 function shareMeta(source) {
-  const sameGame = (game) => (source.title_id ? game.title_id === source.title_id : game.name === source.name);
+  // 同编号的自制程序可能是不同游戏，改名和资料只跟对应目录共享。
+  const sameGame = (game) => (source.kind === "homebrew" || game.kind === "homebrew" || !source.title_id)
+    ? game.name === source.name : game.title_id === source.title_id;
   for (const game of games) {
     if (!sameGame(game)) continue;
     if (game !== source) for (const field of sharedMetaFields) game[field] = source[field];

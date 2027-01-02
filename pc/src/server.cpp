@@ -279,6 +279,8 @@ bool same_text(const std::string& a, const std::string& b) {
 
 struct InstallTask {
   std::string path;
+  // 单项转存核实编号后到实际目录落定之间，按已核实的编号阻止同号任务插队。
+  std::string resolving_serial;
   panplay::InstallResult result;
   std::shared_ptr<panplay::CancelToken> cancel;
   // 平均速度从第一次真正解压算起：续装开头核对已装文件时进度跳得飞快，不算进去。
@@ -660,7 +662,7 @@ std::string game_meta_fields(const std::string& name, const std::string& title_i
 std::string meta_json(const std::string& name, const NameOverrides& overrides, bool detail) {
   const std::string title_id = panplay::find_title_id(name);
   return "{\"name\":\"" + panplay::json_escape(name) + "\",\"title_id\":\"" + panplay::json_escape(title_id) + "\"" +
-         game_meta_fields(name, title_id, overrides, detail) + "}";
+         game_meta_fields(name, panplay::game_key(name), overrides, detail) + "}";
 }
 
 std::string folder_json(const std::string& name, const std::string& path, const std::string& title_id,
@@ -778,6 +780,7 @@ struct ShelfListing {
   struct Folder {
     std::string name;
     std::string path;
+    // 普通目录用编号，同编号的独立副本用完整目录名。主机注册仍用包内编号。
     std::string title_id;
   };
   std::string key;
@@ -840,7 +843,7 @@ void read_listing_placement(ShelfListing& listing, panplay::InstallSink& sink, c
     std::string size_error;
     const std::string marker = panplay::join_storage_path(panplay::join_storage_path(settings.prefix(), dir), ".panplay-done.json");
     if (sink.file_size(marker, &size_error) < 0) continue;
-    listing.orphans.push_back({dir, panplay::join_storage_path(settings.library_path(), dir), panplay::find_title_id(dir)});
+    listing.orphans.push_back({dir, panplay::join_storage_path(settings.library_path(), dir), panplay::game_key(dir)});
   }
   std::sort(listing.orphans.begin(), listing.orphans.end(),
             [](const ShelfListing::Folder& left, const ShelfListing::Folder& right) { return left.name < right.name; });
@@ -863,7 +866,7 @@ std::shared_ptr<const ShelfListing> shelf_listing(panplay::DrivePlugin& drive, b
   for (const auto& child : children) {
     if (!child.is_dir) continue;
     const std::string path = child.path.empty() ? panplay::join_storage_path(library_path, child.name) : child.path;
-    listing->folders.push_back({child.name, path, panplay::find_title_id(child.name)});
+    listing->folders.push_back({child.name, path, panplay::game_key(child.name)});
   }
   panplay::Destination destination;
   std::string dest_error;
@@ -1129,18 +1132,19 @@ std::string games_json(panplay::DrivePlugin& drive, const std::string& query) {
         std::string state = listing->dest_ready ? "install" : "need-settings";
         std::string terms = chosen->name;
         for (const auto* item : group) {
-          const auto it = copies.find(item->serial);
+          const auto copy_key = item->copy_key();
+          const auto it = copies.find(copy_key);
           const bool local = it != copies.end();
-          const bool orphan = local && console_only.count(item->serial);
+          const bool orphan = local && console_only.count(copy_key);
           const std::string path = !local ? kDirectoryPrefix + item->id : orphan ? it->second :
               panplay::join_storage_path(it->second, shelf_variant_dir(item->format));
           std::string status = listing->dest_ready ? "install" : "need-settings";
           if (local) {
-            merged.insert(item->serial);
-            const auto renamed = overrides.find(item->serial);
+            merged.insert(copy_key);
+            const auto renamed = overrides.find(copy_key);
             if (renamed != overrides.end()) title = renamed->second;
             if (orphan) status = "installed";
-            else if (listing->sink_ready) status = shelf_state(placement, item->serial, item->serial, path);
+            else if (listing->sink_ready) status = shelf_state(placement, copy_key, copy_key, path);
             if (!orphan && status == "installed") {
               const auto detail = cached_game_detail(listing->key, path);
               if (detail && detail->state == "update") status = "update";
@@ -1157,7 +1161,10 @@ std::string games_json(panplay::DrivePlugin& drive, const std::string& query) {
                    "\",\"size\":" + std::to_string(item->size) + ",\"archived\":" + (item->archived ? "true" : "false") +
                    ",\"state\":\"" + status + "\"";
           if (orphan) files += ",\"on_drive\":false";
-          if (local) files += ",\"serial\":\"" + item->serial + "\"";
+          if (local) {
+            files += ",\"serial\":\"" + item->serial + "\"";
+            if (copy_key != item->serial) files += ",\"folder\":\"" + copy_key + "\"";
+          }
 #if !defined(PANPLAY_PS5)
           if (item->format == "pkg") files += ",\"pkg_requires_console\":true";
 #endif
@@ -1236,7 +1243,7 @@ std::string games_json(panplay::DrivePlugin& drive, const std::string& query) {
       }
       if (preferred) bytes = preferred->size;
     }
-    rows.push_back({folder_json(folder.name, folder.path, folder.title_id, bytes, state, meta + review_field),
+    rows.push_back({folder_json(folder.name, folder.path, panplay::find_title_id(folder.name), bytes, state, meta + review_field),
                     shown.empty() ? folder.name : shown, std::move(store), listed_game ? listed_game->added_at : 0});
   }
 
@@ -1359,7 +1366,7 @@ void read_remote_detail(const AppSettings& settings, const std::string& path, co
   panplay::GameFolder game;
   game.name = folder_name_of(path);
   game.path = path;
-  game.title_id = panplay::find_title_id(game.name);
+  game.title_id = panplay::game_key(game.name);
   if (auto sink = panplay::open_destination(destination, &dest_error)) {
     detail.state = game_state(*sink, settings.prefix(), game);
     if (detail.state == "installed") {
@@ -1470,7 +1477,7 @@ GameDetail read_game_detail(panplay::DrivePlugin& drive, const AppSettings& sett
   GameDetail detail;
   const std::string game_dir = panplay::game_dir_of(path);
   const auto library = shelf_library();
-  const ShelfGame* shelf = library ? library->find(panplay::find_title_id(folder_name_of(path))) : nullptr;
+  const ShelfGame* shelf = library ? library->find(panplay::game_key(folder_name_of(path))) : nullptr;
   const auto variants = panplay::list_variants(drive, game_dir, error);
   // 网盘里还没有这款游戏，资源库里有：照样列出它的各种格式，装的时候先转存。
   const bool missing = shelf && error->find("errno=-9") != std::string::npos;
@@ -1517,7 +1524,7 @@ GameDetail read_game_detail(panplay::DrivePlugin& drive, const AppSettings& sett
   panplay::GameFolder game;
   game.name = folder_name_of(path);
   game.path = path;
-  game.title_id = panplay::find_title_id(game.name);
+  game.title_id = panplay::game_key(game.name);
   game.sets = panplay::collect_sets(drive, path, error);
   if (!error->empty()) return detail;
   // 有编排、对得上时，列出的压缩包组、有没有更新都按编排（ADR 0012）。
@@ -1572,7 +1579,7 @@ GameDetail read_game_detail(panplay::DrivePlugin& drive, const AppSettings& sett
           // 编排里要在主机上安装的包还没装好：再装一次会补装（游戏文件没变的不重装）。
           if (detail.state == "installed" && pending_console_packages(path) > 0) detail.state = "update";
           // fPKG 装的游戏在主机上被删掉了：要重新装。
-          if (panplay::installed_kind(*sink, settings.prefix(), path) == "pkg" && !console_app_installed(game.title_id)) {
+          if (panplay::installed_kind(*sink, settings.prefix(), path) == "pkg" && !console_app_installed(panplay::find_title_id(game.name))) {
             detail.state = "install";
           }
 #endif
@@ -1607,7 +1614,7 @@ std::string install_location(const AppSettings& settings, const std::string& pat
 // 队列和安装提示沿用游戏库的名称优先级。
 std::string game_display_name(const std::string& path) {
   const std::string name = folder_name_of(path);
-  const std::string title_id = panplay::find_title_id(name);
+  const std::string title_id = panplay::game_key(name);
   const NameOverrides overrides = load_name_overrides();
   if (const auto custom = overrides.find(name_key(name, title_id)); custom != overrides.end()) return custom->second;
   const auto library = shelf_library();
@@ -1656,6 +1663,59 @@ std::vector<ReviewPart> review_parts(const GameDetail& detail) {
 // 照编排装的游戏要在主机上安装的包，安装时对到网盘里的文件，装好、注册后取走去装。按网盘变体目录记。
 std::mutex planned_packages_mu;
 std::map<std::string, std::vector<panplay::DriveEntry>> planned_packages;
+
+// 排队时只有目录版本标识的任务，必须用已经核实的编号判断占用，不能用文件名猜。
+std::string task_serial(const std::string& path, const ShelfLibrary* library) {
+  if (path.rfind(kDirectoryPrefix, 0) != 0) return panplay::find_title_id(folder_name_of(path));
+  const auto* item = library ? library->directory_item(path) : nullptr;
+  return item ? item->serial : "";
+}
+
+// 持有 installs.mu。开始转存时跳过当前任务，另一个尚未解析编号的任务会在轮到它时复核。
+bool title_busy_locked(const std::string& serial, bool include_current = true) {
+  if (serial.empty()) return false;
+  const auto library = shelf_library();
+  const auto matches = [&](const std::string& path) { return task_serial(path, library.get()) == serial; };
+  if (include_current && installs.current &&
+      (installs.current->resolving_serial == serial || matches(installs.current->path))) return true;
+  for (const auto& task : installs.waiting) if (matches(task.path)) return true;
+  return std::any_of(installs.discarding.begin(), installs.discarding.end(), matches);
+}
+
+// 云端可保留多份，主机一次只装一份。首次转存时不认领任何目录，重试时只复用自己的目录。
+// unreadable：存放位置暂时列不出来（FTP 断线之类），不是真的冲突，过一会儿可以再试。
+std::string installation_conflict(panplay::InstallSink& sink, const AppSettings& settings,
+                                  const std::string& serial, const std::string& own = {}, bool* unreadable = nullptr) {
+  if (serial.empty()) return "";
+  const auto prefix = settings.prefix();
+  for (const auto& dir : {prefix, panplay::join_storage_path(prefix, ".panplay-staging")}) {
+    std::string error;
+    const auto names = sink.list_children(dir, &error);
+    if (!error.empty()) {
+      if (unreadable != nullptr) *unreadable = true;
+      return "无法核对存放位置：" + error;
+    }
+    for (const auto& name : names) {
+      if (!panplay::is_title_folder(name, serial) || ascii_lower(name) == ascii_lower(own)) continue;
+      return dir == prefix ? "主机上已有同编号的游戏（" + serial + "），请先卸载再安装"
+                           : "同编号的游戏（" + serial + "）尚未装完，请先完成或删除该安装";
+    }
+  }
+#if defined(PANPLAY_PS5)
+  // 自己按 fPKG 装的不算冲突：装好的有完成标记，交给主机后中断的有交接记录。
+  if (console_app_installed(serial) &&
+      (own.empty() || (!has_console_handoff(own) && panplay::installed_kind(sink, prefix, own) != "pkg"))) {
+    return "主机上已有相同编号的程序（" + serial + "），请先卸载再安装";
+  }
+  const auto linked = managed_game_source(serial);
+  const auto linked_folder = folder_name_of(linked);
+  const bool linked_copy = panplay::game_key(linked_folder) != panplay::find_title_id(linked_folder);
+  if (!linked.empty() && (own.empty() || ((own != serial || linked_copy) && linked != install_location(settings, own)))) {
+    return "主机上已注册同编号的游戏（" + serial + "），请先卸载再安装";
+  }
+#endif
+  return "";
+}
 
 // 这个游戏是按 fPKG 交给主机装的（完成标记的 kind 是 pkg，ADR 0014）：存放位置里只有完成标记，游戏在主机的安装目录里。
 bool installed_as_package(const AppSettings& settings, const std::string& path) {
@@ -1720,7 +1780,7 @@ std::string claim_console_path(const std::string& path, const std::string& queue
   const bool queued = (installs.current && installs.current->path == path) ||
                       std::any_of(installs.waiting.begin(), installs.waiting.end(),
                                   [&](const InstallTask& task) { return task.path == path; });
-  if (queued) return queued_reason;
+  if (queued || title_busy_locked(panplay::find_title_id(folder_name_of(path)))) return queued_reason;
   if (!installs.discarding.insert(path).second) return "正在处理这个游戏，稍等再试";
   return "";
 }
@@ -1817,6 +1877,7 @@ std::string one_game_json(const std::string& path, bool cached) {
   const std::string key = shelf_key(settings);
   const std::string name = folder_name_of(path);
   const std::string title_id = panplay::find_title_id(name);
+  const std::string entry_key = panplay::game_key(name);
   std::optional<GameDetail> detail = cached_game_detail(key, path);
   std::string source = detail ? "cache" : "none";
   std::string state = detail ? detail->state : "";
@@ -1836,7 +1897,7 @@ std::string one_game_json(const std::string& path, bool cached) {
     const bool placement = state == "install" || state == "continue" || state == "installed" || state == "update" ||
                            state == "other";
     if (placement && listing && listing->sink_ready) {
-      const std::string listed = shelf_state(listing->placement, name, title_id, path);
+      const std::string listed = shelf_state(listing->placement, name, entry_key, path);
       state = listed == "installed" && (state == "update" || state == "other") ? state : listed;
     }
   } else if (!cached) {
@@ -1855,7 +1916,7 @@ std::string one_game_json(const std::string& path, bool cached) {
       }
       if (store_game_size(sizes_key(settings), path, size)) library_changed();
     }
-    sync_shelf_state(key, name, title_id, live.state);
+    sync_shelf_state(key, name, entry_key, live.state);
     // 暂存区已经没了（在别处删掉或装完），下次就是从头装，旧记录取较大值会把进度显示高。
     if (live.state == "install" || live.state == "installed" || live.state == "update") forget_install_progress(path);
     detail = live;
@@ -1872,7 +1933,7 @@ std::string one_game_json(const std::string& path, bool cached) {
   if (detail) json += std::string(",\"remote\":") + (not_on_drive(*detail, path) ? "true" : "false");
   // 盘架编排的版本，和这种格式有没有已经通知盘架、还没重新分析的问题（ADR 0012）。
   if (const auto library = shelf_library()) {
-    if (const ShelfVariant* variant = library->variant(title_id, panplay::variant_format(path))) {
+    if (const ShelfVariant* variant = library->variant(entry_key, panplay::variant_format(path))) {
       json += std::string(",\"shelf_plan\":") + (variant->plan ? std::to_string(variant->plan->rev) : "0") +
               ",\"shelf_feedback\":" + (shelf_feedback_pending(path) ? "true" : "false") +
               ",\"console_packages\":" + console_packages_json(path);
@@ -1908,7 +1969,7 @@ std::string one_game_json(const std::string& path, bool cached) {
     const auto others = reviews_of_title(title_id, detail->fingerprint);
     json += ",\"other_review\":" + (others.empty() ? std::string("null") : review_json(others.front()));
   }
-  return json + game_meta_fields(name, title_id, load_name_overrides(), true) + "}";
+  return json + game_meta_fields(name, entry_key, load_name_overrides(), true) + "}";
 }
 
 constexpr double kRecentRateSeconds = 60;
@@ -2015,7 +2076,7 @@ std::optional<panplay::InstallPlan> install_plan_for(panplay::DrivePlugin& drive
                                                      ShelfPlan* shelf_plan = nullptr) {
   const auto library = shelf_library();
   const ShelfVariant* variant =
-      library ? library->variant(panplay::find_title_id(folder_name_of(path)), panplay::variant_format(path)) : nullptr;
+      library ? library->variant(panplay::game_key(folder_name_of(path)), panplay::variant_format(path)) : nullptr;
   if (variant == nullptr || !variant->plan) return std::nullopt;
   std::string error;
   auto full = load_shelf_plan(drive, panplay::find_title_id(folder_name_of(path)), *variant, &error);
@@ -2081,6 +2142,17 @@ panplay::InstallResult run_install(const std::string& path, panplay::CancelToken
       result.message = error;
       // 填好了却连不上（FTP 那头的主机在休眠、网络还没恢复），等一会儿再连；没填好的等也没用。
       result.auto_resume = !settings.dest().empty();
+      return result;
+    }
+    // 已入盘副本、普通来源和重启续装都会经过这里。不能绕过同编号互斥。
+    const auto serial = panplay::find_title_id(folder_name_of(path));
+    bool unreadable = false;
+    error = installation_conflict(*sink, settings, serial, panplay::install_folder_name(path), &unreadable);
+    if (!error.empty()) {
+      result.status = "error";
+      result.message = error;
+      // 和连不上存放位置一样处理：网络恢复后自动接着装。
+      result.auto_resume = unreadable;
       return result;
     }
     // 网盘里还没有、盘架资源库里有的：先转存进来，网盘装不下时才先腾空间；按上限退游戏在转存后的后台做（ADR 0011）。
@@ -2230,20 +2302,11 @@ std::string resolve_directory_task(std::string& path, panplay::CancelToken& canc
       const auto latest = load_settings();
       if (latest.drive != settings.drive || latest.library_path() != settings.library_path() ||
           latest.dest() != settings.dest() || latest.prefix() != settings.prefix()) return "游戏库或存放位置已变化，请重新选择";
-      const auto same = [&](const std::string& name) { return ascii_lower(name) == ascii_lower(id); };
-      for (const auto& dir : {settings.prefix(), panplay::join_storage_path(settings.prefix(), ".panplay-staging")}) {
-        std::string read_error;
-        const auto dirs = sink->list_children(dir, &read_error);
-        if (!read_error.empty()) return "无法核对存放位置：" + read_error;
-        if (std::any_of(dirs.begin(), dirs.end(), same)) return "已有同编号的游戏或未完成的安装：" + id;
-      }
-#if defined(PANPLAY_PS5)
-      if (console_app_installed(id)) return "主机上已有相同编号的程序：" + id;
-#endif
+      const auto occupied = installation_conflict(*sink, settings, id);
+      if (!occupied.empty()) return occupied;
       std::lock_guard<std::mutex> lock(installs.mu);
-      const auto same_game = [&](const std::string& other) { return panplay::find_title_id(folder_name_of(other)) == id; };
-      for (const auto& task : installs.waiting) if (same_game(task.path)) return "已有同编号的安装排队：" + id;
-      for (const auto& other : installs.discarding) if (same_game(other)) return "正在处理同编号的游戏：" + id;
+      if (title_busy_locked(id, false)) return "已有同编号的游戏正在安装或处理中：" + id;
+      installs.current->resolving_serial = id;
       return "";
     };
     auto drive = open_drive();
@@ -2260,6 +2323,7 @@ std::string resolve_directory_task(std::string& path, panplay::CancelToken& canc
     {
       std::lock_guard<std::mutex> lock(installs.mu);
       installs.current->path = path;
+      installs.current->resolving_serial.clear();
       save_queue_locked();
     }
     {
@@ -2485,7 +2549,7 @@ std::string task_json(const InstallTask& task, const char* state, const NameOver
          ",\"retryable\":" + (r.retryable ? "true" : "false") + rate_fields(task, std::strcmp(state, "running") == 0) +
          (task.path.rfind(kDirectoryPrefix, 0) == 0 ?
               ",\"kind\":\"homebrew\",\"display_name\":\"" + panplay::json_escape(name) + "\"" :
-              game_meta_fields(name, title_id, overrides, false)) + "}";
+              game_meta_fields(name, panplay::game_key(name), overrides, false)) + "}";
 }
 
 // 队列顺序：正在装的，排队的，最近完成的。
@@ -2885,14 +2949,14 @@ void handle_client(SOCKET client, bool local_peer) {
         reply_json(client, 400, json_error("名称太长"));
         return;
       }
-      const std::string error = save_name_override(name_key(name, panplay::find_title_id(name)), display);
+      const std::string error = save_name_override(name_key(name, panplay::game_key(name)), display);
       if (!error.empty()) {
         reply_json(client, 500, json_error(error));
         return;
       }
       library_changed();
     } else {
-      const std::string title_id = panplay::find_title_id(name);
+      const std::string title_id = panplay::game_key(name);
       const auto library = shelf_library();
       const ShelfGame* shelf = library ? library->find(title_id) : nullptr;
       const bool homebrew = shelf != nullptr && shelf->homebrew();
@@ -3230,17 +3294,6 @@ void handle_client(SOCKET client, bool local_peer) {
             reply_json(client, 409, json_error("此版本已经变更，请同步资源库后重新选择"));
             return;
           }
-          if (!selected->serial.empty()) {
-            const auto matches = [&](const std::string& other) {
-              return panplay::find_title_id(folder_name_of(other)) == selected->serial;
-            };
-            if ((installs.current && matches(installs.current->path)) ||
-                std::any_of(installs.waiting.begin(), installs.waiting.end(), [&](const auto& task) { return matches(task.path); }) ||
-                std::any_of(installs.discarding.begin(), installs.discarding.end(), matches)) {
-              reply_json(client, 409, json_error("这个程序正在安装或处理中，请刷新列表"));
-              return;
-            }
-          }
 #if !defined(PANPLAY_PS5)
           if (selected->format == "pkg") {
             reply_json(client, 409, json_error("自制 PKG 请在主机上安装"));
@@ -3250,6 +3303,11 @@ void handle_client(SOCKET client, bool local_peer) {
         }
         if (running || waiting != installs.waiting.end()) {
           reply_json(client, 409, json_error("这个游戏已经在安装队列里"));
+          return;
+        }
+        const auto serial = task_serial(path, shelf_library().get());
+        if (title_busy_locked(serial)) {
+          reply_json(client, 409, json_error("同编号的游戏（" + serial + "）正在安装、排队或处理中"));
           return;
         }
         if (installs.discarding.count(path) != 0) {
@@ -3473,8 +3531,8 @@ void handle_client(SOCKET client, bool local_peer) {
       const bool queued = (installs.current && same_game(installs.current->path)) ||
                           std::any_of(installs.waiting.begin(), installs.waiting.end(),
                                       [&](const InstallTask& task) { return same_game(task.path); });
-      if (queued) {
-        reply_json(client, 409, json_error("这个游戏还在安装队列里，先取消再删除"));
+      if (queued || title_busy_locked(panplay::find_title_id(folder_name_of(path)))) {
+        reply_json(client, 409, json_error("这个游戏或同编号的游戏仍在处理，请稍后再删除"));
         return;
       }
       if (!installs.discarding.insert(path).second) {
@@ -3491,7 +3549,8 @@ void handle_client(SOCKET client, bool local_peer) {
 #if defined(PANPLAY_PS5)
         // 游戏开着时删文件，游戏会崩；ShadowMountPlus、Kraken Mount 管着、主机上没挂盘游的挂载时，卸挂载那一步也拦不住，所以先查一次。
         const std::string game_dir = console_game_dir(settings, path);
-        if (whole && panplay::installed_kind(*sink, settings.prefix(), path) == "pkg") {
+        if (whole && (panplay::installed_kind(*sink, settings.prefix(), path) == "pkg" ||
+                      has_console_handoff(panplay::install_folder_name(path)))) {
           // fPKG 装的游戏从主机上卸载（连同补丁、放进 backports 的文件），卸掉了再删完成标记。
           error = uninstall_pkg_title(panplay::find_title_id(folder_name_of(path)));
           running = error == kTitleBusyError;
@@ -3523,7 +3582,10 @@ void handle_client(SOCKET client, bool local_peer) {
       if (error.empty()) erase_path(installs.finished, path);
     }
     if (error.empty()) forget_install_progress(path);
-    if (error.empty() && whole) forget_console_packages(path);
+    if (error.empty() && whole) {
+      forget_console_packages(path);
+      forget_console_handoff(panplay::install_folder_name(path));
+    }
     if (!error.empty()) {
       reply_json(client, running ? 409 : 500, json_error(error));
       return;

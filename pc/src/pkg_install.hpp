@@ -49,6 +49,12 @@ std::vector<PkgStep> plan_pkg_steps(const ShelfPlan& plan, const std::vector<pan
 panplay::InstallResult install_pkg_game(std::shared_ptr<panplay::DrivePlugin> drive, panplay::InstallSink& sink,
                                         const PkgInstallRequest& request);
 
+// 本体开始交给主机、完成标记还没写好的这段时间，主机上可能已经有这个编号的程序。记下是哪个存放目录
+//（install_folder_name）交的，续装时才认得出是自己装的。存在数据目录 console-handoffs.json，写好标记或卸载后清掉。
+void remember_console_handoff(const std::string& folder);
+bool has_console_handoff(const std::string& folder);
+void forget_console_handoff(const std::string& folder);
+
 // 从主机上卸载 fPKG 装的游戏（连同补丁），再删掉放进 backports 的文件。返回错误，成功为空。
 std::string uninstall_pkg_title(const std::string& title_id, const std::string& backports_root = "/data/homebrew/backports");
 

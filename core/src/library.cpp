@@ -111,7 +111,13 @@ std::string join_storage_path(std::string prefix, const std::string& relative) {
   return prefix + "/" + rest;
 }
 
-std::string find_title_id(const std::string& name) {
+std::string game_key(const std::string& name) {
+  // 只认盘游生成的完整目录名，普通目录仍沿用原来的编号识别规则。
+  if (name.size() == 9 + 4 + 32 && name.compare(9, 4, "-pp-") == 0 && name.compare(0, 9, "PANP00001") != 0 &&
+      name.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZ") == 4 && name.find_first_not_of("0123456789", 4) == 9 &&
+      name.find_first_not_of("0123456789abcdef", 13) == std::string::npos) {
+    return name;
+  }
   const std::string upper = [&] {
     std::string value = name;
     for (char& ch : value) ch = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
@@ -135,6 +141,13 @@ std::string find_title_id(const std::string& name) {
   };
   if (upper.size() == 9 && in_range(0, 4, 'A', 'Z') && in_range(4, 9, '0', '9')) return upper;
   return "";
+}
+
+std::string find_title_id(const std::string& name) { return game_key(name).substr(0, 9); }
+
+bool is_title_folder(const std::string& name, const std::string& serial) {
+  const std::string key = game_key(name);
+  return !key.empty() && key.size() == name.size() && key.substr(0, 9) == serial;
 }
 
 bool is_variant_dir(const std::string& name) {

@@ -121,7 +121,7 @@ std::string check_package(const DriveEntry& file, const DirectoryItem& item) {
 
 std::string install_copy(DrivePlugin& drive, const std::string& root, const std::string& surl, const std::string& pwd,
                          const DirectoryItem& item, CancelToken& cancel,
-                         const std::function<std::string(const std::string&)>& conflict, std::string& serial, std::string& cleanup) {
+                         const DirectoryCheck& check, std::string& key, std::string& cleanup) {
   const bool pkg = item.format == "pkg";
   if (cancel.cancelled()) return "已暂停";
   if (root.empty() || root.front() != '/' || (root + "/").find("/../") != std::string::npos ||
@@ -159,15 +159,10 @@ std::string install_copy(DrivePlugin& drive, const std::string& root, const std:
   }
   if (!error.empty()) return error;
   if (cancel.cancelled()) return "已暂停";
-  serial = directory_title_id(drive, copy, item.format, &error);
+  const auto serial = directory_title_id(drive, copy, item.format, &error);
   if (!error.empty()) return error;
   // 从文件名推断的 hint_serial 仅供展示。按包内真实编号查冲突，已核实过的编号不能变化。
   if (serial.empty() || (!item.serial.empty() && item.serial != serial)) return "实际游戏编号与目录来源不一致，请同步资源库";
-  if (cancel.cancelled()) return "已暂停";
-  if (conflict) {
-    error = conflict(serial);
-    if (!error.empty()) return error;
-  }
   if (cancel.cancelled()) return "已暂停";
   if (!pkg && item.filename != folder) {
     error = drive.move_path(path, join_storage_path(stage.path, folder));
@@ -184,14 +179,31 @@ std::string install_copy(DrivePlugin& drive, const std::string& root, const std:
     if (error.empty()) existing = drive.list(root, &error);
   }
   if (!error.empty()) return "无法核对游戏库目录：" + error;
-  for (const auto& entry : existing) {
-    if (panplay::find_title_id(entry.name) == serial) return "网盘游戏库已有相同编号 " + serial + "，请先在盘架检查";
+  if (cancel.cancelled()) return "已暂停";
+  bool isolated = false;
+  if (check) {
+    error = check(serial, isolated);
+    if (!error.empty()) return error;
   }
+  // 每个目录版本只能有自己的副本。别的游戏只占用相同编号时，保留它并另选目录。
+  const auto dedicated = serial + "-pp-" + item.id;
+  const auto known = item.copy_key();
+  const auto dedicated_lower = lower(dedicated);
+  for (const auto& entry : existing) {
+    const auto other = panplay::game_key(entry.name);
+    if ((!known.empty() && other == known) || lower(entry.name) == dedicated_lower) {
+      return "网盘已有这个版本，请刷新列表后从详情安装";
+    }
+    if (known.empty() && panplay::find_title_id(entry.name) == serial) isolated = true;
+  }
+  if (isolated && panplay::game_key(dedicated) != dedicated) return "无法区分同编号的网盘副本，请同步资源库";
+  key = isolated ? dedicated : serial;
+  if (cancel.cancelled()) return "已暂停";
   const auto before = find_dir(drive, "/盘游", stage.path, error);
   if (!error.empty()) return error;
   if (before.file_id != stage.id) return "临时目录已变化，已停止加入";
   if (cancel.cancelled()) return "已暂停";
-  const auto target = join_storage_path(root, serial);
+  const auto target = join_storage_path(root, key);
   const auto move_error = drive.move_path(stage.path, target);
   // 移动响应可能超时，列表也可能暂未刷新。只重查，不再发起移动；一旦提交，即使暂停也要确认结果。
   for (const int delay_ms : {0, 200, 500, 1000}) {
@@ -211,11 +223,11 @@ std::string install_copy(DrivePlugin& drive, const std::string& root, const std:
 
 std::string transfer_directory_item(DrivePlugin& drive, const std::string& root, const std::string& surl,
                                     const std::string& pwd, const DirectoryItem& item, CancelToken& cancel,
-                                    const std::function<std::string(const std::string&)>& conflict, std::string* error) {
-  std::string serial, cleanup;
-  const auto reason = install_copy(drive, root, surl, pwd, item, cancel, conflict, serial, cleanup);
+                                    const DirectoryCheck& check, std::string* error) {
+  std::string key, cleanup;
+  const auto reason = install_copy(drive, root, surl, pwd, item, cancel, check, key, cleanup);
   if (error) *error = reason + cleanup;
-  return reason.empty() ? serial : "";
+  return reason.empty() ? key : "";
 }
 
 int run_directory_transfer_self_test() {
@@ -332,10 +344,13 @@ int run_directory_transfer_self_test() {
   item.hint_serial = "DEMO00520";
   item.size = 1024;
   std::string error;
-  const auto run = [&](TestDrive& drive, const std::string& conflict = "") {
+  const auto run = [&](TestDrive& drive, const std::string& conflict = "", bool listed = false) {
     CancelToken cancel;
     return transfer_directory_item(drive, "/lib", "5sample", "", item, cancel,
-                                   [&](const auto& id) { return id == "DEMO00520" ? conflict : "编号错误"; }, &error);
+                                   [&](const auto& id, bool& isolated) {
+                                     isolated = listed;
+                                     return id == "DEMO00520" ? conflict : "编号错误";
+                                   }, &error);
   };
   TestDrive pkg;
   if (run(pkg) != "DEMO00520" || !pkg.files.count("/lib/DEMO00520/@pkg/demo.pkg") || pkg.requests != 1 ||
@@ -343,6 +358,32 @@ int run_directory_transfer_self_test() {
   if (!run(pkg).empty() || error.empty() || pkg.removed != 1 || !pkg.files.count("/lib/DEMO00520/@pkg/demo.pkg")) {
     return bad("同编号的现有副本应保留");
   }
+  item.id = std::string(32, 'a');
+  const auto dedicated = "DEMO00520-pp-" + item.id;
+  const auto target = "/lib/" + dedicated;
+  TestDrive listed;
+  if (run(listed, "", true) != dedicated || !listed.files.count(target + "/@pkg/demo.pkg") ||
+      listed.files.count("/lib/DEMO00520") || listed.removed) return bad("资源库同号、网盘未转存时使用独立目录");
+  TestDrive shared;
+  shared.put("/lib", "root");
+  shared.put("/lib/DEMO00520", "original");
+  shared.put("/lib/DEMO00520/@pkg", "original-pkg");
+  if (run(shared) != dedicated || !shared.files.count(target + "/@pkg/demo.pkg") ||
+      shared.files.at("/lib/DEMO00520/@pkg").file_id != "original-pkg" || shared.removed) {
+    return bad("保留网盘同编号原副本并另存");
+  }
+  if (!run(shared).empty() || error.empty() || shared.moves != 1 || shared.removed != 1 ||
+      shared.files.at(target).file_id != "mine" || shared.files.at("/lib/DEMO00520").file_id != "original") {
+    return bad("同一版本不能重复转存");
+  }
+  item.serial = "DEMO00520";
+  if (!run(pkg).empty() || error.empty() || pkg.moves != 1 || pkg.removed != 2 ||
+      !pkg.files.count("/lib/DEMO00520/@pkg/demo.pkg")) return bad("已知副本不能重复转存到独立目录");
+  item.serial.clear();
+  TestDrive occupied;
+  occupied.race = true;
+  if (!run(occupied, "", true).empty() || error.empty() || occupied.removed != 1 ||
+      occupied.files[target].file_id != "external") return bad("独立目录移动时已被其他副本占用");
   TestDrive delayed;
   delayed.move_timeout = true;
   delayed.hidden = 2;
@@ -353,7 +394,7 @@ int run_directory_transfer_self_test() {
   if (!run(invisible).empty() || error.empty() || invisible.moves != 1 || invisible.checks != 4 ||
       invisible.removed != 0 || !invisible.files.count("/lib/DEMO00520")) return bad("无法确认时有限次重查，保留已移动的副本");
   TestDrive rejected;
-  if (!run(rejected, "编号被占用").empty() || error != "编号被占用" || rejected.removed != 1 ||
+  if (!run(rejected, "编号被占用", true).empty() || error != "编号被占用" || rejected.removed != 1 ||
       rejected.files.count(rejected.temp)) return bad("编号占用时只清理本次临时目录");
   TestDrive paused;
   CancelToken cancel;
@@ -394,6 +435,9 @@ int run_directory_transfer_self_test() {
   item.size = folder.param.size() + 7;
   if (run(folder) != "DEMO00520" || !folder.files.count("/lib/DEMO00520/@folder/sce_sys/param.json") ||
       !error.empty()) return bad("目录大小和改名");
+  TestDrive listed_folder;
+  if (run(listed_folder, "", true) != dedicated || !listed_folder.files.count(target + "/@folder/sce_sys/param.json") ||
+      listed_folder.removed) return bad("相同编号的目录版另存后仍保留 @folder");
   TestDrive wrong_size;
   ++item.size;
   if (!run(wrong_size).empty() || error.empty() || wrong_size.removed != 1) return bad("目录大小不符");
