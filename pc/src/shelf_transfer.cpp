@@ -1,6 +1,7 @@
 #include "shelf_transfer.hpp"
 
 #include "detail_cache.hpp"
+#include "directory_transfer.hpp"
 #include "drive_usage.hpp"
 #include "game_sizes.hpp"
 #include "shelf_library.hpp"
@@ -266,6 +267,83 @@ void tidy_drive_later(std::shared_ptr<panplay::DrivePlugin> drive, AppSettings s
       }
     }
   }).detach();
+}
+
+PrepareResult prepare_directory_on_drive(panplay::DrivePlugin& drive, const AppSettings& settings, const std::string& key,
+                                         std::string& path, const std::set<std::string>& busy, panplay::CancelToken& cancel,
+                                         const std::function<void(const std::string&)>& say,
+                                         const std::function<std::string(const std::string&)>& conflict) {
+  PrepareResult out;
+  const auto library = shelf_library();
+  const DirectoryShare* share = nullptr;
+  const auto* item = library ? library->directory_item(path, &share) : nullptr;
+  if (!item) {
+    out.error = "这个版本已从来源中撤下或发生变化，请同步后重新选择";
+    out.retryable = false;
+    return out;
+  }
+#if !defined(PANPLAY_PS5)
+  if (item->format == "pkg") {
+    out.error = "自制 PKG 请在主机上运行盘游安装";
+    out.retryable = false;
+    return out;
+  }
+#endif
+  const auto root = shelf_root(settings.library_path());
+  if (library->library_dir != root || root.empty() || root.front() != '/') {
+    out.error = "盘游游戏库目录和盘架不一致，请在设置中核对";
+    return out;
+  }
+  if (cancel.cancelled()) return out;
+  // 别的浏览器可能还开着转存前的页面。先核对已知副本，再决定是否需要腾网盘空间。
+  if (!item->serial.empty()) {
+    if (conflict) out.error = conflict(item->serial);
+    if (!out.error.empty()) return out;
+    std::string read_error;
+    const auto folders = drive.list(root, &read_error);
+    if (read_error.size() >= 8 && read_error.compare(read_error.size() - 8, 8, "errno=-9") == 0) read_error.clear();
+    if (!read_error.empty()) {
+      out.error = "无法核对已有副本：" + read_error;
+      return out;
+    }
+    for (const auto& dir : folders) {
+      if (panplay::find_title_id(dir.name) != item->serial) continue;
+      out.error = "网盘已有这个程序，请刷新列表后从详情安装";
+      out.retryable = false;
+      return out;
+    }
+  }
+  const auto quota = drive.quota();
+  if (quota.error.empty() && quota.total > 0 && quota.total - quota.used < item->size) {
+    const auto room = make_room(drive, settings, key, *library, "", item->size, Room::fit, busy, cancel, say);
+    out.error = room.error;
+    if (!out.error.empty() || cancel.cancelled()) return out;
+  }
+  say("正在转存「" + item->name + "」并核对游戏编号…");
+  const auto check = [&](const std::string& serial) -> std::string {
+    // 等候转存时可能同步到另一份清单，不能用新的来源或另一个包继续安装。
+    const auto latest = shelf_library();
+    const DirectoryShare* owner = nullptr;
+    const auto* selected = latest ? latest->directory_item(path, &owner) : nullptr;
+    if (!selected || selected->source_id != item->source_id || owner->surl != share->surl ||
+        selected->file_id != item->file_id || selected->format != item->format || latest->library_dir != root) {
+      return "来源或版本已变化，请刷新后重新选择";
+    }
+    if ((!item->serial.empty() && item->serial != serial) || (latest->find(serial) && selected->serial != serial)) {
+      return "编号 " + serial + " 与资源库中其他游戏冲突，已停止安装";
+    }
+    return conflict ? conflict(serial) : "";
+  };
+  const auto serial = transfer_directory_item(drive, root, share->surl, share->pwd, *item, cancel, check, &out.error);
+  if (serial.empty()) {
+    if (!cancel.cancelled() && out.error.empty()) out.error = "未取得有效的程序编号";
+    return out;
+  }
+  remember_directory_copy(*item, serial, root);
+  path = panplay::join_storage_path(panplay::join_storage_path(root, serial), shelf_variant_dir(item->format));
+  forget_game_detail(path);
+  out.transferred = true;
+  return out;
 }
 
 PrepareResult prepare_on_drive(panplay::DrivePlugin& drive, const AppSettings& settings, const std::string& sizes_key,

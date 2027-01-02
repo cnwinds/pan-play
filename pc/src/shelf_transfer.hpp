@@ -30,6 +30,12 @@ PrepareResult prepare_on_drive(panplay::DrivePlugin& drive, const AppSettings& s
                                const std::string& path, const std::set<std::string>& busy, panplay::CancelToken& cancel,
                                const std::function<void(const std::string&)>& say);
 
+// 按选定版本把目录来源中的单项转存到本人网盘。成功后把临时队列标识替换为核实的真实路径。
+PrepareResult prepare_directory_on_drive(panplay::DrivePlugin& drive, const AppSettings& settings, const std::string& key,
+                                         std::string& path, const std::set<std::string>& busy, panplay::CancelToken& cancel,
+                                         const std::function<void(const std::string&)>& say,
+                                         const std::function<std::string(const std::string&)>& conflict);
+
 // 游戏区超过设置的上限、或网盘剩余低于保底时，把能再转回来的游戏移出网盘，keep 这个游戏目录不动。返回移出了几个。
 int tidy_drive(panplay::DrivePlugin& drive, const AppSettings& settings, const std::string& sizes_key,
                const std::string& keep, const std::set<std::string>& busy);

@@ -75,6 +75,20 @@ struct ShelfVariant {
   std::string source_id;
 };
 
+// 只有明确选中后才按单项文件编号转存。id 绑定一次采集的内容，group 只用于显示。
+struct DirectoryItem {
+  std::string id, group, source_id, file_id, name, filename, format, md5, hint_serial, variant, serial;
+  std::int64_t size = 0;
+  bool archived = false;
+};
+
+struct DirectoryShare {
+  std::string source_id, surl, pwd;
+  std::vector<DirectoryItem> items;
+};
+
+inline constexpr char kDirectoryPrefix[] = ":directory:";
+
 struct ShelfSource {
   std::string id;
   std::string name;
@@ -102,7 +116,7 @@ struct ShelfGameInfo {
 struct ShelfGame {
   std::string title_id;
   // game（商业游戏，资料来自商店）或 homebrew（自制程序，ADR 0016）：自制程序由盘架从网盘目录添加，不查商店、
-  // 不对 PlayStation-Titles，格式没有分享链接，盘游不转存、不移出网盘。
+  // 不对 PlayStation-Titles。未转存的目录版本单列在 directory_shares，已转存的副本不自动移出网盘。
   std::string kind = "game";
   std::int64_t concept_id = 0;
   // 这款的商店页是空的、盘架借了同名游戏那页的资料时，那页的 conceptId；查商店用它。没借时为 0。
@@ -125,12 +139,21 @@ struct ShelfLibrary {
   std::string library_dir;
   std::vector<ShelfGame> games;
   std::vector<ShelfSource> sources;
+  std::vector<DirectoryShare> directory_shares;
+
+  // 与盘架发布计数一致，同组版本和已关联的网盘副本只计一次。
+  std::size_t game_count() const;
+  const DirectoryItem* directory_item(const std::string& path, const DirectoryShare** owner = nullptr) const;
 
   const ShelfGame* find(const std::string& title_id) const;
   // 网盘里变体目录对应的那种格式（variant_format 给 exfat、folder、other），没有时为空指针。
   const ShelfVariant* variant(const std::string& title_id, const std::string& variant_format) const;
 };
 
+std::string shelf_root(std::string path);
+
+// 仅在已核对真实包编号且单项转存成功后登记，供重启和后续同步复用。
+void remember_directory_copy(const DirectoryItem& item, const std::string& serial, const std::string& root);
 std::shared_ptr<ShelfLibrary> parse_shelf_library(const std::string& text, std::string* error);
 
 // 这种格式的完整编排：资源库里是旧格式、本来就带着时直接用；只有摘要时到网盘 /盘游/编排/<编号>/<surl>.json 取，

@@ -9,6 +9,7 @@
 #include <ctime>
 #include <fstream>
 #include <mutex>
+#include <map>
 #include <sstream>
 #include <unordered_set>
 #include <thread>
@@ -34,6 +35,115 @@ std::shared_ptr<const ShelfLibrary> current;
 std::string seen_file_id;
 std::int64_t fetched_at = 0;
 std::string last_error;
+
+bool valid_hex_id(const std::string& id) {
+  return id.size() == 32 && id.find_first_not_of("0123456789abcdef") == std::string::npos;
+}
+
+bool valid_serial(const std::string& value) {
+  return value.size() == 9 && value != "PANP00001" &&
+         value.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZ") == 4 &&
+         value.find_first_not_of("0123456789", 4) == std::string::npos;
+}
+
+void read_directory_shares(const panplay::Json& doc, ShelfLibrary& library) {
+  const auto* shares = doc.get("directory_shares");
+  if (!shares) return;
+  std::unordered_set<std::string> seen, accepted;
+  for (const auto& entry : shares->array) {
+    const auto* items = entry.get("items");
+    DirectoryShare share{entry.str("source_id"), entry.str("surl"), entry.str("pwd"), {}};
+    if (!items || share.surl.size() < 3 || share.surl.size() > 101 ||
+        (share.surl.front() != '1' && share.surl.front() != '5') ||
+        share.surl.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-") != std::string::npos ||
+        (!share.pwd.empty() && (share.pwd.size() != 4 ||
+          share.pwd.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789") != std::string::npos))) continue;
+    bool enabled = false;
+    for (const auto& source : library.sources) {
+      if (source.id == share.source_id && source.kind == "baidu_share") enabled = true;
+    }
+    if (!enabled || !accepted.insert(share.source_id).second) continue;
+    for (const auto& row : items->array) {
+      DirectoryItem item;
+      item.source_id = share.source_id;
+      item.id = row.str("id");
+      item.group = row.str("group");
+      item.file_id = row.str("file_id");
+      item.filename = row.str("filename");
+      item.name = row.str("name");
+      item.format = row.str("format");
+      item.variant = row.str("variant");
+      item.archived = row.boolean_or("archived", false);
+      item.md5 = row.str("md5");
+      item.hint_serial = row.str("hint_serial");
+      const auto bytes = row.num("size");
+      if (!valid_hex_id(item.id) || !valid_hex_id(item.group) ||
+          item.file_id.empty() || item.file_id.size() > 20 || item.file_id.front() == '0' ||
+          item.file_id.find_first_not_of("0123456789") != std::string::npos ||
+          item.filename.empty() || item.filename == "." || item.filename == ".." ||
+          item.filename.find_first_of("/\\\r\n") != std::string::npos || item.filename.find('\0') != std::string::npos ||
+          item.name.empty() || (item.format != "pkg" && item.format != "folder") ||
+          !(bytes > 0 && bytes <= 9007199254740991.0) || static_cast<std::int64_t>(bytes) != bytes ||
+          (!item.hint_serial.empty() && !valid_serial(item.hint_serial)) ||
+          (!item.md5.empty() && !valid_hex_id(item.md5)) || !seen.insert(item.id).second) continue;
+      item.size = static_cast<std::int64_t>(bytes);
+      const auto serial = row.str("serial");
+      const auto* game = library.find(serial);
+      const auto* variant = library.variant(serial, item.format);
+      if (valid_serial(serial) && game && game->homebrew() && variant && variant->source_id == item.source_id) {
+        item.serial = serial;
+      }
+      share.items.push_back(std::move(item));
+    }
+    if (!share.items.empty()) library.directory_shares.push_back(std::move(share));
+  }
+}
+
+// 本机核实的编号只关联同一转存目录和同一文件修订。盘架发布的正式条目优先。
+using CopyIds = std::map<std::string, std::string>;
+
+std::filesystem::path copies_path() { return panplay::app_data_dir() / "directory-copies.json"; }
+
+CopyIds read_copies(const std::string& root) {
+  CopyIds ids;
+  std::ifstream file(copies_path(), std::ios::binary);
+  if (!file) return ids;
+  std::stringstream text;
+  text << file.rdbuf();
+  const auto doc = panplay::Json::parse(text.str(), nullptr);
+  const auto* rows = doc.get("copies");
+  if (doc.str("root") == root && rows) {
+    for (const auto& row : rows->array) {
+      if (valid_hex_id(row.str("id")) && valid_serial(row.str("serial"))) ids[row.str("id")] = row.str("serial");
+    }
+  }
+  return ids;
+}
+
+void apply_copies(ShelfLibrary& library, const CopyIds& ids) {
+  for (auto& share : library.directory_shares) {
+    for (auto& item : share.items) {
+      const auto it = ids.find(item.id);
+      if (!item.serial.empty() || it == ids.end() || library.find(it->second)) continue;
+      item.serial = it->second;
+      ShelfGame game;
+      game.title_id = item.serial;
+      game.kind = "homebrew";
+      game.name = item.name;
+      game.info.name_origin = "directory";
+      game.info.variant_label = item.variant;
+      for (const auto& source : library.sources) {
+        if (source.id == item.source_id) game.info.source_name = source.name;
+      }
+      ShelfVariant variant;
+      variant.format = item.format;
+      variant.size = item.size;
+      variant.source_id = item.source_id;
+      game.variants.push_back(std::move(variant));
+      library.games.push_back(std::move(game));
+    }
+  }
+}
 
 std::filesystem::path cache_file() { return panplay::app_data_dir() / "shelf-library.json"; }
 
@@ -76,9 +186,10 @@ std::string pull(panplay::DrivePlugin& drive, const std::function<void()>& on_ch
     auto library = parse_shelf_library(text, &parse_error);
     if (!library) return "资源库读不懂：" + parse_error;
     write_cache(text);
-    const std::size_t count = library->games.size();
+    const std::size_t count = library->game_count();
     {
       std::lock_guard<std::mutex> lock(mu);
+      apply_copies(*library, read_copies(library->library_dir));
       current = std::move(library);
       seen_file_id = entry.file_id;
       fetched_at = static_cast<std::int64_t>(std::time(nullptr));
@@ -118,6 +229,68 @@ void sync_loop(const std::function<std::shared_ptr<panplay::DrivePlugin>()>& ope
 }
 
 }  // namespace
+
+std::string shelf_root(std::string path) {
+  while (path.size() > 1 && path.back() == '/') path.pop_back();
+  return path;
+}
+
+std::size_t ShelfLibrary::game_count() const {
+  std::unordered_set<std::string> groups, copies;
+  for (const auto& share : directory_shares) {
+    for (const auto& item : share.items) {
+      groups.insert(item.group);
+      if (!item.serial.empty()) copies.insert(item.serial);
+    }
+  }
+  return games.size() - copies.size() + groups.size();
+}
+
+const DirectoryItem* ShelfLibrary::directory_item(const std::string& path, const DirectoryShare** owner) const {
+  if (path.rfind(kDirectoryPrefix, 0) != 0) return nullptr;
+  const auto id = path.substr(sizeof(kDirectoryPrefix) - 1);
+  if (!valid_hex_id(id)) return nullptr;
+  for (const auto& share : directory_shares) {
+    for (const auto& item : share.items) {
+      if (item.id != id) continue;
+      if (owner) *owner = &share;
+      return &item;
+    }
+  }
+  return nullptr;
+}
+
+void remember_directory_copy(const DirectoryItem& item, const std::string& serial, const std::string& root) {
+  if (!valid_serial(serial) || !valid_hex_id(item.id)) return;
+  std::lock_guard<std::mutex> lock(mu);
+  auto ids = read_copies(root);
+  for (auto it = ids.begin(); it != ids.end();) {
+    if (it->second == serial) it = ids.erase(it);
+    else ++it;
+  }
+  ids[item.id] = serial;
+  if (current && current->library_dir == root) {
+    auto next = std::make_shared<ShelfLibrary>(*current);
+    apply_copies(*next, ids);
+    current = std::move(next);
+  }
+  std::error_code ec;
+  const auto dest = copies_path();
+  std::filesystem::create_directories(dest.parent_path(), ec);
+  auto tmp = dest;
+  tmp += ".tmp";
+  std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+  out << "{\"root\":\"" << panplay::json_escape(root) << "\",\"copies\":[";
+  bool first = true;
+  for (const auto& [id, code] : ids) {
+    out << (first ? "" : ",") << "{\"id\":\"" << id << "\",\"serial\":\"" << code << "\"}";
+    first = false;
+  }
+  out << "]}";
+  out.close();
+  if (out) std::filesystem::rename(tmp, dest, ec);
+  if (!out || ec) panplay::log_warn("无法保存网盘目录副本编号，重启后可能需要重新核对");
+}
 
 std::vector<std::string> ShelfGame::formats_from(const std::string& source_id) const {
   std::vector<std::string> formats;
@@ -227,7 +400,7 @@ std::shared_ptr<ShelfLibrary> parse_shelf_library(const std::string& text, std::
   }
   auto library = std::make_shared<ShelfLibrary>();
   library->generated_at = static_cast<std::int64_t>(json.num("generated_at"));
-  library->library_dir = json.str("library_dir");
+  library->library_dir = shelf_root(json.str("library_dir"));
   // 选项取整份资源库，空来源也保留。冒号开头的 ID 留给本地分类。
   std::unordered_set<std::string> ids;
   if (const auto* sources = json.get("sources")) {
@@ -305,6 +478,7 @@ std::shared_ptr<ShelfLibrary> parse_shelf_library(const std::string& text, std::
     }
     library->games.push_back(std::move(game));
   }
+  read_directory_shares(json, *library);
   return library;
 }
 
@@ -405,7 +579,10 @@ void start_shelf_library_sync(std::function<std::shared_ptr<panplay::DrivePlugin
     if (started) return;
     started = true;
     refreshed_at = Clock::now();
-    if (auto cached = parse_shelf_library(read_cache(), nullptr)) current = std::move(cached);
+    if (auto cached = parse_shelf_library(read_cache(), nullptr)) {
+      apply_copies(*cached, read_copies(cached->library_dir));
+      current = std::move(cached);
+    }
   }
   std::thread([open_drive = std::move(open_drive), on_change = std::move(on_change)] {
     sync_loop(open_drive, on_change);
@@ -433,13 +610,9 @@ void use_shelf_library(std::shared_ptr<const ShelfLibrary> library) {
 
 std::string shelf_library_status_json(const std::string& library_path) {
   std::lock_guard<std::mutex> lock(mu);
-  const auto trimmed = [](std::string path) {
-    while (path.size() > 1 && path.back() == '/') path.pop_back();
-    return path;
-  };
-  const bool mismatch = current && !current->library_dir.empty() && trimmed(current->library_dir) != trimmed(library_path);
+  const bool mismatch = current && !current->library_dir.empty() && current->library_dir != shelf_root(library_path);
   return "{\"loaded\":" + std::string(current ? "true" : "false") +
-         ",\"count\":" + std::to_string(current ? current->games.size() : 0) +
+         ",\"count\":" + std::to_string(current ? current->game_count() : 0) +
          ",\"generated_at\":" + std::to_string(current ? current->generated_at : 0) +
          ",\"fetched_at\":" + std::to_string(fetched_at) + ",\"library_dir\":\"" +
          panplay::json_escape(current ? current->library_dir : "") + "\",\"mismatch\":" + (mismatch ? "true" : "false") +

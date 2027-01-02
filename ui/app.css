@@ -451,6 +451,41 @@ button:disabled { cursor: default; }
   gap: 2rem 1.35rem;
 }
 
+.shelf.directory-list {
+  display: block;
+  border-radius: 12px;
+  background: var(--deck);
+}
+
+.directory-game {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 2fr);
+  gap: 0.5rem 1.25rem;
+  padding: 0.9rem 1.2rem;
+  overflow-wrap: anywhere;
+}
+
+.directory-game + .directory-game { border-top: 1px solid var(--line); }
+.directory-title { font-size: 1rem; font-weight: 600; }
+.directory-files summary { color: var(--signal-hi); cursor: pointer; font-size: 0.9rem; }
+.directory-files summary:hover { text-decoration: underline; }
+.directory-files > * + *, .directory-files details[open] > .directory-file { margin-top: 0.6rem; }
+.directory-files details[open] > .directory-file { border-left: 2px solid var(--line); padding-left: 0.8rem; }
+
+.directory-file {
+  display: grid;
+  align-items: center;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 0.8rem;
+}
+
+.directory-info { font-size: 0.85rem; }
+.directory-meta { color: var(--text); }
+.directory-filename, .directory-status { color: var(--muted); font-size: 0.8rem; }
+.directory-status:not(:empty) { color: var(--signal-hi); }
+.directory-status.warn:not(:empty) { color: var(--amber); }
+.directory-file .btn:disabled { color: var(--muted); opacity: 1; }
+
 .empty {
   padding: 4rem 0;
   color: var(--muted);
@@ -1776,6 +1811,8 @@ body.drawer-open { overflow: hidden; }
   white-space: nowrap;
 }
 
+.queue-item.expanded .queue-text span { white-space: normal; overflow-wrap: anywhere; }
+
 .queue-item[data-state="installed"] .queue-text span { color: var(--mint); }
 .queue-item[data-state="install"] .queue-text span,
 .queue-item[data-state="continue"] .queue-text span,
@@ -2387,6 +2424,8 @@ body.drawer-open { overflow: hidden; }
   .library-title-row { gap: 0.5rem; }
   .library-head h1 { font-size: 1.5rem; }
   .library-head .count { font-size: 1.15rem; }
+  .directory-game { grid-template-columns: minmax(0, 1fr); padding: 0.85rem; }
+  .directory-file .btn { padding-inline: 0.55rem; }
 
   .shelf {
     grid-template-columns: repeat(auto-fill, minmax(132px, 1fr));

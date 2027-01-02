@@ -1,4 +1,6 @@
 #include "console_packages.hpp"
+#include "directory_metadata.hpp"
+#include "directory_transfer.hpp"
 #include "shelf_library.hpp"
 #include "shelf_plan.hpp"
 #include "shelf_transfer.hpp"
@@ -570,6 +572,39 @@ const char* kHomebrewLibrary = R"({"version":2,"games":[
  {"title_id":"HBRW00002","kind":"homebrew","name":"封面不对","info":{"cover_file":"/盘游/../x.img"},"variants":[{"format":"folder"}]},
  {"title_id":"PPSA00032","kind":"别的种类","name":"不认识的 kind 当普通游戏","variants":[{"format":"exfat","surl":"1s32"}]}]})";
 
+int check_directory_catalog() {
+  const std::string doc = R"({"version":2,"library_dir":"/lib/","games":[],
+    "sources":[{"id":"sub","name":"目录","kind":"baidu_share"}],
+    "directory_shares":[{"source_id":"sub","surl":"5-example","items":[
+      {"id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","group":"cccccccccccccccccccccccccccccccc","name":"游戏",
+       "filename":"demo.pkg","format":"pkg","size":1200,"file_id":"9007199254740993","hint_serial":"DEMO00021"},
+      {"id":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","group":"cccccccccccccccccccccccccccccccc","name":"游戏",
+       "filename":"旧版","format":"folder","size":3100,"file_id":"23","archived":true},
+      {"id":"dddddddddddddddddddddddddddddddd","group":"cccccccccccccccccccccccccccccccc","name":"坏路径",
+       "filename":"../demo.pkg","format":"pkg","size":1200,"file_id":"33"},
+      {"id":"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee","group":"cccccccccccccccccccccccccccccccc","name":"坏编号",
+       "filename":"demo.pkg","format":"pkg","size":1200,"file_id":"3,4"}]}]})";
+  const auto library = parse_shelf_library(doc, nullptr);
+  if (!library || library->directory_shares.size() != 1 || library->directory_shares[0].items.size() != 2 ||
+      library->game_count() != 1 || !library->games.empty() || library->library_dir != "/lib") {
+    return fail("仅目录的资源库应按游戏计数，排除非法文件名和编号");
+  }
+  const DirectoryShare* owner = nullptr;
+  const auto* item = library->directory_item(":directory:" + std::string(32, 'a'), &owner);
+  if (!item || !owner || owner->surl != "5-example" || item->file_id != "9007199254740993" ||
+      item->hint_serial != "DEMO00021" || !item->serial.empty() || !owner->items[1].archived ||
+      library->directory_item(":directory-group:" + std::string(32, 'c'))) return fail("目录选择或大整数编号错误");
+  const auto saved = shelf_library();
+  use_shelf_library(library);
+  FakeDrive drive;
+  panplay::CancelToken cancel;
+  auto stale = ":directory:" + std::string(32, 'f');
+  const auto rejected = prepare_directory_on_drive(drive, test_settings(1), "test", stale, {}, cancel, {}, {});
+  use_shelf_library(saved);
+  if (rejected.error.empty() || rejected.retryable || drive.transfers || !drive.nodes.empty()) return fail("失效版本不能继续转存");
+  return 0;
+}
+
 int check_sources() {
   const auto library = parse_shelf_library(R"({"version":2,
     "sources":[{"id":"site-a","name":"同名","kind":"wp2468c"},{"id":"site-b","name":"同名","kind":"wp2468c"},
@@ -690,6 +725,8 @@ int check_homebrew() {
 }  // namespace
 
 int run_shelf_self_test() {
+  if (const int result = run_directory_metadata_self_test()) return result;
+  if (const int result = run_directory_transfer_self_test()) return result;
   const auto saved = shelf_library();
   if (const int parse = check_parse()) return parse;
   if (const int planned = check_plan()) return planned;
@@ -698,6 +735,7 @@ int run_shelf_self_test() {
   if (const int remote = check_remote_layers()) return remote;
   if (const int packages = check_packages()) return packages;
   if (const int sources = check_sources()) return sources;
+  if (const int directory = check_directory_catalog()) return directory;
   if (const int homebrew = check_homebrew()) return homebrew;
   use_shelf_library(parse_shelf_library(kLibrary, nullptr));
   int result = check_transfer_and_room();

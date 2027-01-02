@@ -375,7 +375,10 @@ class BaiduDrive final : public DrivePlugin {
         return {};
       }
       const Json* list = json.get("list");
-      if (!list || list->type != Json::Type::array) break;
+      if (!list || list->type != Json::Type::array) {
+        if (error) *error = "百度未返回网盘目录清单";
+        return {};
+      }
       for (const Json& item : list->array) {
         DriveEntry entry;
         entry.file_id = item.str("fs_id");
@@ -543,6 +546,21 @@ class BaiduDrive final : public DrivePlugin {
   }
 
   ShareTransfer transfer_share(const std::string& surl, const std::string& pwd, const std::string& dest_dir) override {
+    return transfer_selection(surl, pwd, dest_dir, nullptr);
+  }
+
+  ShareTransfer transfer_share_item(const std::string& surl, const std::string& pwd, const std::string& file_id,
+                                    const std::string& dest_dir) override {
+    if (file_id.empty() || file_id.size() > 20 || file_id.front() == '0' ||
+        file_id.find_first_not_of("0123456789") != std::string::npos) {
+      return {{}, "分享文件编号无效，请重新同步资源库", true, false, {}};
+    }
+    return transfer_selection(surl, pwd, dest_dir, &file_id);
+  }
+
+ private:
+  ShareTransfer transfer_selection(const std::string& surl, const std::string& pwd, const std::string& dest_dir,
+                                   const std::string* file_id) {
     ShareTransfer out;
     std::string token;
     if (auto error = bdstoken(&token); !error.empty()) {
@@ -550,9 +568,14 @@ class BaiduDrive final : public DrivePlugin {
       return out;
     }
     const auto slash = dest_dir.find_last_of('/');
-    for (const std::string& dir : {slash == 0 ? std::string() : dest_dir.substr(0, slash), dest_dir}) {
+    const auto parent = slash == 0 ? std::string() : dest_dir.substr(0, slash);
+    // 独立 PKG 转进临时目录的 @pkg，整个文件夹直接转进临时目录。重名即停止。
+    const auto temp = file_id && dest_dir.substr(slash + 1) == "@pkg" ? parent : dest_dir;
+    // 单文件还需创建临时目录的上级，首次使用时它可能不存在。
+    const auto ancestor = file_id && temp == parent ? temp.substr(0, temp.find_last_of('/')) : std::string();
+    for (const std::string& dir : {ancestor, parent, dest_dir}) {
       if (dir.empty()) continue;
-      if (auto error = make_dir(token, dir); !error.empty()) {
+      if (auto error = make_dir(token, dir, file_id && dir == temp ? &out.created_dir_id : nullptr); !error.empty()) {
         out.error = error;
         return out;
       }
@@ -565,8 +588,8 @@ class BaiduDrive final : public DrivePlugin {
       }
     }
     const std::string short_url = share_short(surl);
-    const std::string feature = "1" + short_url;
-    const std::string cookie = pan_cookie() + (randsk.empty() ? "" : "; BDCLND=" + randsk);
+    const std::string feature = surl.rfind('5', 0) == 0 ? surl : "1" + short_url;
+    std::string cookie = pan_cookie() + (randsk.empty() ? "" : "; BDCLND=" + randsk);
     // 分享页对浏览器 UA 会跳登录页、藏起 bdstoken 这些字段，要用网盘客户端的 UA。
     const HttpResponse page =
         client_.send({"https://pan.baidu.com/s/" + feature, "GET", "",
@@ -589,10 +612,8 @@ class BaiduDrive final : public DrivePlugin {
       out.invalid = true;
       return out;
     }
-    const std::string page_token = page_field(page.body, "bdstoken");
-    const std::string share_id = page_field(page.body, "shareid");
-    const std::string share_uk = page_field(page.body, "share_uk");
-    if (page_token.empty() || page_field(page.body, "loginstate").empty()) {
+    const auto [page_token, share_id, share_uk] = share_fields(page.body);
+    if (page_token.empty()) {
       out.error = "分享页里没有登录态，请重新扫码登录";
       return out;
     }
@@ -602,31 +623,43 @@ class BaiduDrive final : public DrivePlugin {
       return out;
     }
 
-    Json listed;
-    if (auto error = share_get("https://pan.baidu.com/share/list?app_id=250528&bdstoken=" + page_token +
-                                   "&channel=chunlei&root=1&shorturl=" + short_url + "&web=5",
-                               "https://pan.baidu.com/s/" + feature, cookie, kBrowserUa, &listed);
-        !error.empty()) {
-      out.error = error;
-      return out;
-    }
-    if (const int code = static_cast<int>(listed.num("errno")); code != 0) {
-      out.error = share_error(code, "列分享失败");
-      out.invalid = share_gone(code);
-      return out;
-    }
-    std::string fsids;
-    if (const Json* list = listed.get("list"); list && list->type == Json::Type::array) {
-      for (const Json& item : list->array) {
-        if (item.str("fs_id").empty()) continue;
-        fsids += (fsids.empty() ? "" : ",") + item.str("fs_id");
-        out.names.push_back(item.str("server_filename"));
+    // 公开目录的转存可能需要分享页临时下发的访客标记，仅用于本次请求。
+    for (const auto& [name, value] : page.headers) {
+      if (name != "set-cookie") continue;
+      if (value.rfind("PANPSC=", 0) == 0 || value.rfind("BAIDUID=", 0) == 0 || value.rfind("BAIDUID_BFESS=", 0) == 0) {
+        cookie += "; " + value.substr(0, value.find(';'));
       }
     }
-    if (fsids.empty()) {
-      out.error = "分享内容为空";
-      out.invalid = true;
-      return out;
+    std::string fsids;
+    if (file_id) {
+      // 不能转成浮点数，部分百度文件编号超过 2^53。单项绝不列出或转存分享根目录。
+      fsids = *file_id;
+    } else {
+      Json listed;
+      if (auto error = share_get("https://pan.baidu.com/share/list?app_id=250528&bdstoken=" + page_token +
+                                     "&channel=chunlei&root=1&shorturl=" + short_url + "&web=5",
+                                 "https://pan.baidu.com/s/" + feature, cookie, kBrowserUa, &listed);
+          !error.empty()) {
+        out.error = error;
+        return out;
+      }
+      if (const int code = static_cast<int>(listed.num("errno")); code != 0) {
+        out.error = share_error(code, "列分享失败");
+        out.invalid = share_gone(code);
+        return out;
+      }
+      if (const Json* list = listed.get("list"); list && list->type == Json::Type::array) {
+        for (const Json& item : list->array) {
+          if (item.str("fs_id").empty()) continue;
+          fsids += (fsids.empty() ? "" : ",") + item.str("fs_id");
+          out.names.push_back(item.str("server_filename"));
+        }
+      }
+      if (fsids.empty()) {
+        out.error = "分享内容为空";
+        out.invalid = true;
+        return out;
+      }
     }
 
     HttpRequest request{"https://pan.baidu.com/share/transfer?app_id=250528&bdstoken=" + page_token +
@@ -645,6 +678,11 @@ class BaiduDrive final : public DrivePlugin {
       return out;
     }
     const Json json = Json::parse(response.body, nullptr);
+    const auto* result = json.get("errno");
+    if (response.status != 200 || !result || result->type != Json::Type::number) {
+      out.error = "百度转存接口返回异常，请稍后重试";
+      return out;
+    }
     const int code = static_cast<int>(json.num("errno"));
     if (code == 0) return out;
     const std::string message = json.str("show_msg").empty() ? json.str("err_msg") : json.str("show_msg");
@@ -658,6 +696,10 @@ class BaiduDrive final : public DrivePlugin {
                                                              [](int c) { return c == -30 || c == -8; });
     // 百度偶尔回「已存在」但目标目录里并没有，要列一下核实，不然这款游戏会被当成已经在网盘里。
     if (code == 4 || code == -8 || code == -30 || (code == 12 && all_exist)) {
+      if (file_id) {
+        out.error = "临时目录已有同名内容，无法确认本次转存，请重试";
+        return out;
+      }
       std::string list_error;
       const auto entries = list(dest_dir, &list_error);
       const bool present = list_error.empty() && std::any_of(entries.begin(), entries.end(), [&](const DriveEntry& entry) {
@@ -688,6 +730,23 @@ class BaiduDrive final : public DrivePlugin {
     out.error = (message.empty() ? "转存失败" : message) + " errno=" + std::to_string(code) +
                 (item_codes.empty() ? "" : "（" + std::to_string(item_codes.front()) + "）");
     return out;
+  }
+
+ public:
+  std::string ensure_directory(const std::string& path) override {
+    if (path.empty() || path.front() != '/') return "无效的网盘目录";
+    std::string token;
+    if (auto error = bdstoken(&token); !error.empty()) return error;
+    std::string directory;
+    for (std::size_t pos = 1; pos < path.size();) {
+      const auto next = std::min(path.find('/', pos), path.size());
+      const auto segment = path.substr(pos, next - pos);
+      if (segment.empty() || segment == "." || segment == "..") return "无效的网盘目录";
+      directory += "/" + segment;
+      if (auto error = make_dir(token, directory); !error.empty()) return error;
+      pos = next + 1;
+    }
+    return "";
   }
 
   std::string move_path(const std::string& from, const std::string& to) override {
@@ -741,8 +800,10 @@ class BaiduDrive final : public DrivePlugin {
     }
   }
 
-  // 分享链接 /s/1AbCd 里的 1 是路径的一部分，verify、list 要去掉它。
-  static std::string share_short(const std::string& surl) { return !surl.empty() && surl[0] == '1' ? surl.substr(1) : surl; }
+  // 分享页保留 /s/1 或 /s/5 的前缀，verify、list 的 shorturl 都去掉首位标记。
+  static std::string share_short(const std::string& surl) {
+    return !surl.empty() && (surl[0] == '1' || surl[0] == '5') ? surl.substr(1) : surl;
+  }
 
   static bool share_gone(int code) { return code == 105 || code == -7 || code == 117 || code == -21 || code == 115; }
 
@@ -774,6 +835,29 @@ class BaiduDrive final : public DrivePlugin {
     const auto end = html.find_first_of(",}\r\n", pos);
     std::string value = html.substr(pos, end == std::string::npos ? std::string::npos : end - pos);
     return value == "null" || value == "0" || value == "false" ? "" : value;
+  }
+
+  struct ShareFields {
+    std::string token;
+    std::string id;
+    std::string uk;
+  };
+
+  // /s/5… 页可能先写入一份未登录的占位配置。与盘架一样，从同一个完整的 locals 对象取字段。
+  static ShareFields share_fields(const std::string& html) {
+    const std::string marker = "locals.mset(";
+    for (auto pos = html.find(marker); pos != std::string::npos;) {
+      const auto begin = pos + marker.size();
+      pos = html.find(marker, begin);
+      const auto end = std::min(pos, html.find("</script>", begin));
+      const auto fields = Json::parse(html.substr(begin, end - begin), nullptr);
+      if (fields.str("loginstate") != "1" && !fields.boolean_or("loginstate", false)) continue;
+      ShareFields values{fields.str("bdstoken"), fields.str("shareid"), fields.str("share_uk")};
+      if (!values.token.empty() && !values.id.empty() && !values.uk.empty()) return values;
+    }
+    // 旧版分享页直接内嵌对象。
+    if (page_field(html, "loginstate").empty()) return {};
+    return {page_field(html, "bdstoken"), page_field(html, "shareid"), page_field(html, "share_uk")};
   }
 
   // 凭提取码换 randsk（拼进 cookie 的 BDCLND，本身已经是编码过的，不要再编码）。转存时要带上登录 cookie。
@@ -816,7 +900,7 @@ class BaiduDrive final : public DrivePlugin {
     return "";
   }
 
-  std::string make_dir(const std::string& token, const std::string& path) {
+  std::string make_dir(const std::string& token, const std::string& path, std::string* exclusive_id = nullptr) {
     Json created;
     if (auto error = web_api("/api/create", {{"a", "commit"}},
                              "path=" + url_encode(path) + "&isdir=1&block_list=%5B%5D&rtype=0", token, &created);
@@ -825,7 +909,13 @@ class BaiduDrive final : public DrivePlugin {
     }
     // -8：目录已经有了
     const int code = static_cast<int>(created.num("errno"));
-    return code == 0 || code == -8 ? "" : "建网盘目录 " + path + " 失败 errno=" + std::to_string(code);
+    if (code == -8 && !exclusive_id) return "";
+    if (code != 0) return "建网盘目录 " + path + " 失败 errno=" + std::to_string(code);
+    if (exclusive_id) {
+      *exclusive_id = created.str("fs_id");
+      if (exclusive_id->empty()) return "无法确认新建临时目录编号，请检查 " + path;
+    }
+    return "";
   }
 
   std::string bdstoken(std::string* token) {

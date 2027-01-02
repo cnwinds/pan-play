@@ -54,11 +54,20 @@ const classificationText = { GAME_BUNDLE: "捆绑包", PREMIUM_EDITION: "高级�
 let games = [];
 let filter = "all";
 let sources = [];
+let directoryView = false;
+let savedSource = "";
+try {
+  savedSource = localStorage.getItem("panplay.source") || "";
+} catch {
+  // 浏览器可能没有开放本地存储。
+}
 let refreshNote = "";
 // 筛选：cn 只看有中文的，multi 只看多人同屏的（都按商店资料），homebrew 只看盘架里添加的自制程序；
 // sortBy 为空时按网盘目录顺序；浏览器刷新时会恢复下拉框上次的选择，所以从下拉框取初值。
 const refine = { cn: false, multi: false, homebrew: false };
 let sortBy = sortSelect.value;
+let directorySort = "newest";
+const siteSearchHint = search.placeholder;
 let query = "";
 let searchTimer = 0;
 // 游戏库按页从服务器取：loaded 是已经取到的位置，total 是符合当前筛选的总数，counts 是当前来源的数量。
@@ -294,10 +303,28 @@ function paintArt(art, game) {
 /* 游戏库 */
 
 // 分页和自动刷新时保留选择。来源改名或增删时才更新选项，避免打断正在使用的下拉框。
-function updateSources(next = []) {
-  if (next.length === sources.length && next.every((s, i) =>
+function updateSources(next = [], selected = "") {
+  const active = next.find((s) => s.id === selected) || next[0];
+  const id = active?.id || "";
+  if (id && id !== savedSource) {
+    savedSource = id;
+    try {
+      localStorage.setItem("panplay.source", id);
+    } catch {
+      // 本次使用仍保留所选来源。
+    }
+  }
+  directoryView = active?.kind === "baidu_share";
+  shelf.classList.toggle("directory-list", directoryView);
+  // 作者目录没有商店评分、发售日、语言和人数。切回网站时恢复之前的筛选。
+  for (const button of refineButtons) button.hidden = directoryView;
+  for (const option of sortSelect.options) {
+    option.hidden = directoryView && !["newest", "name"].includes(option.value);
+  }
+  sortSelect.value = directoryView ? directorySort : sortBy;
+  search.placeholder = directoryView ? "搜索名称、版本或文件名" : siteSearchHint;
+  if (id === sourceSelect.value && next.length === sources.length && next.every((s, i) =>
     s.id === sources[i].id && s.name === sources[i].name && s.kind === sources[i].kind)) return;
-  const selected = sourceSelect.value;
   sources = next;
   const names = new Map();
   for (const { name } of sources) names.set(name, (names.get(name) || 0) + 1);
@@ -305,10 +332,10 @@ function updateSources(next = []) {
   const options = sources.map(({ name, id }) => {
     const n = (seen.get(name) || 0) + 1;
     seen.set(name, n);
-    return new Option(names.get(name) > 1 || name === "全部来源" ? `${name}（${n}）` : name, id);
+    return new Option(names.get(name) > 1 ? `${name}（${n}）` : name, id);
   });
-  sourceSelect.replaceChildren(new Option("全部来源", ""), ...options);
-  sourceSelect.value = sources.some((s) => s.id === selected) ? selected : "";
+  sourceSelect.replaceChildren(...options);
+  sourceSelect.value = id;
   sourceSelect.parentElement.hidden = !sources.length;
 }
 
@@ -327,14 +354,14 @@ function renderCounts() {
   }
   shelfEmpty.hidden = loaded > 0;
   const source = sources.find((item) => item.id === sourceSelect.value);
-  if (source && (query || filter !== "all" || refine.homebrew || refine.cn || refine.multi)) {
+  if (source && (query || filter !== "all" || (!directoryView && (refine.homebrew || refine.cn || refine.multi)))) {
     shelfEmpty.textContent = "此来源没有匹配的游戏。请清除搜索或筛选条件后再试。";
   } else if (source?.kind === "baidu_share") {
-    shelfEmpty.textContent = `请在盘架的「${source.name}」中选择游戏，点击「加入网盘」。盘游同步资源库后，这里就会显示可安装的程序。`;
+    shelfEmpty.textContent = "此来源还没有可安装的程序。请同步资源库后再试。";
   } else if (source) shelfEmpty.textContent = "此来源暂无游戏。请切换来源或稍后再试。";
   else if (!counts.all) shelfEmpty.textContent = "游戏库目录里还没有游戏文件夹。";
   else if (query) shelfEmpty.textContent = `没有找到“${search.value.trim()}”。`;
-  else if (refine.homebrew && !refine.cn && !refine.multi) shelfEmpty.textContent = "没有符合筛选的自制程序。在盘架里添加后会出现在这里。";
+  else if (refine.homebrew && !refine.cn && !refine.multi) shelfEmpty.textContent = "没有符合筛选的自制程序。";
   else if (refine.cn || refine.multi) shelfEmpty.textContent = "没有符合筛选的游戏。商店资料还在补全时，稍后会多一些。";
   else if (filter === "installed") shelfEmpty.textContent = "还没有装到主机上的游戏。";
   else if (filter === "continue") shelfEmpty.textContent = "没有装到一半的游戏。";
@@ -344,6 +371,7 @@ function renderCounts() {
 
 // 当前窗口放得下几个游戏：按书架实际的列数和行高算，再多一行，好让页面滚得起来。
 function pageSize() {
+  if (directoryView) return Math.max(12, Math.ceil(window.innerHeight / 72) + 2);
   const style = getComputedStyle(shelf);
   const columns = style.gridTemplateColumns.split(" ").filter((part) => part.endsWith("px"));
   const perRow = columns.length || Math.max(1, Math.floor((window.innerWidth - 64) / 186));
@@ -365,21 +393,25 @@ async function fetchShelf({ reset = false, fresh = false, keep = false } = {}) {
   shelfMore.textContent = "正在加载更多…";
   const limit = reset && (fresh || keep) ? Math.max(loaded, pageSize()) : pageSize();
   const params = new URLSearchParams({ offset: reset ? 0 : loaded, limit });
-  const sourceId = sourceSelect.value;
+  const sourceId = sourceSelect.value || (reset ? savedSource : "");
   if (sourceId) params.set("source", sourceId);
   if (filter !== "all") params.set("filter", filter);
   if (query) params.set("q", query);
-  if (refine.cn) params.set("cn", "1");
-  if (refine.multi) params.set("multi", "1");
-  if (refine.homebrew) params.set("homebrew", "1");
-  if (sortBy) params.set("sort", sortBy);
+  const directory = sources.find((item) => item.id === sourceId)?.kind === "baidu_share";
+  if (directory) params.set("sort", directorySort);
+  else {
+    if (refine.cn) params.set("cn", "1");
+    if (refine.multi) params.set("multi", "1");
+    if (refine.homebrew) params.set("homebrew", "1");
+    if (sortBy) params.set("sort", sortBy);
+  }
   if (fresh) params.set("fresh", "1");
   try {
     const data = await api("/api/games?" + params);
     if (token !== pageToken) return;
-    updateSources(data.sources);
-    // 选中的来源已被删除。丢弃旧来源这一页，从「全部来源」的第一页重新取。
-    if (sourceId !== sourceSelect.value) return fetchShelf({ reset: true });
+    updateSources(data.sources, data.selected_source ?? sourceId);
+    // 翻页途中当前来源被删除时，从服务端选中的有效来源重新取第一页。
+    if (!reset && sourceId !== sourceSelect.value) return fetchShelf({ reset: true });
     const page = data.games || [];
     for (const game of page) syncGameState(game);
     // 格子整个换掉后，手柄焦点和关详情时要回到的格子都换到同一款游戏的新格子上。
@@ -449,6 +481,8 @@ function reloadShelf() {
 
 // 格子上画出来的东西：这些都没变时格子原样留着。整个换掉封面要重新加载，游戏库一重取整页就闪一下。
 function tileLook(game) {
+  if (directoryView) return JSON.stringify([query, displayName(game), game.directory_items, game.variant_label,
+    game.version, game.title_id, game.archive_bytes, game.shelf_format, game.pkg_requires_console]);
   return [game.cover_url, game.title_id, game.name, displayName(game), platformText(game), game.has_cn_sub,
     game.has_cn_voice, game.rating, game.rating_count].join("\n");
 }
@@ -456,7 +490,7 @@ function tileLook(game) {
 // previous 是重取前的格子，样子没变的留用，换上新的游戏对象。
 function tileFor(game, previous) {
   const old = previous && previous.get(game.path);
-  if (!old || old.look !== tileLook(game)) return buildTile(game);
+  if (!old || old.look !== tileLook(game)) return buildTile(game, old);
   old.game = game;
   tiles.set(game.path, old);
   paintTile(game);
@@ -467,14 +501,15 @@ function refreshTile(game) {
   const entry = tiles.get(game.path);
   if (!entry) return;
   if (entry.look !== tileLook(game)) {
-    entry.tile.replaceWith(buildTile(game));
+    entry.tile.replaceWith(buildTile(game, entry));
     return;
   }
   entry.game = game;
   paintTile(game);
 }
 
-function buildTile(game) {
+function buildTile(game, previous) {
+  if (directoryView) return buildDirectoryRow(game, previous);
   const tile = el("button", "tile");
   tile.type = "button";
   const art = buildArt(game);
@@ -504,7 +539,133 @@ function paintTile(game) {
   const entry = tiles.get(game.path);
   if (!entry) return;
   entry.tile.dataset.state = game.state;
-  paintArt(entry.art, game);
+  if (entry.rows) entry.rows.forEach((row) => paintDirectoryItem(entry, row));
+  else paintArt(entry.art, game);
+}
+
+// 目录源用文件列表展示。虚拟路径只用作安装和队列的标识，不能当成网盘目录操作。
+function isDirectoryPath(path) {
+  return path?.startsWith(":directory:") || path?.startsWith(":directory-group:");
+}
+
+function buildDirectoryRow(game, previous) {
+  const tile = el("article", "directory-game");
+  const entry = { tile, game, rows: [], look: tileLook(game), query };
+  const files = el("div", "directory-files");
+  tile.append(el("h2", "directory-title", displayName(game)), files);
+  const addItem = (parent, item) => {
+    const file = el("div", "directory-file");
+    const info = el("div", "directory-info");
+    const format = item?.format || game.shelf_format;
+    const label = [format === "pkg" ? "PKG" : variantLabel(format), item?.variant || game.variant_label,
+      game.version, formatBytes(item?.size || game.archive_bytes).replace(" ", "\u00a0"), item?.serial || game.title_id].filter(Boolean);
+    info.append(el("div", "directory-meta num", label.join(" · ")));
+    if (item?.filename && item.filename !== displayName(game)) info.append(el("div", "directory-filename", item.filename));
+    const status = el("div", "directory-status");
+    const action = el("button", "btn small primary");
+    action.type = "button";
+    const row = { item, action, status };
+    entry.rows.push(row);
+    action.addEventListener("click", () => directoryAction(entry, row));
+    info.append(status);
+    file.append(info, action);
+    parent.append(file);
+  };
+  const addVersions = (items, key, label, expanded) => {
+    if (!items.length) return;
+    const box = el("details", key);
+    const saved = previous?.query === query ? previous.tile.querySelector("." + key)?.open : undefined;
+    const hit = query && !displayName(game).toLowerCase().includes(query) && items.some((item) =>
+      [item.filename, item.variant, item.serial].some((value) => value?.toLowerCase().includes(query)));
+    box.open = saved ?? Boolean(expanded || hit);
+    const installed = items.some((item) => ["installed", "update"].includes(item.state));
+    box.append(el("summary", "", label + "（" + items.length + "）" + (installed ? " · 有已装版本" : "")));
+    for (const item of items) addItem(box, item);
+    files.append(box);
+  };
+  if (game.directory_items?.length) {
+    const current = game.directory_items.filter((item) => !item.archived);
+    if (current.length === 1) addItem(files, current[0]);
+    else addVersions(current, "directory-current", "选择版本", false);
+    addVersions(game.directory_items.filter((item) => item.archived), "directory-history", "历史版本", !current.length);
+  } else if (!isDirectoryPath(game.path)) {
+    // 旧资源库中的已入盘程序没有文件清单，仍然从详情查看并安装。
+    addItem(files, null);
+  }
+  tiles.set(game.path, entry);
+  paintTile(game);
+  return tile;
+}
+
+function paintDirectoryItem(entry, row) {
+  const { item, action, status } = row;
+  const game = item || entry.game;
+  const task = taskFor(game.path);
+  const remote = isDirectoryPath(game.path);
+  const active = task && task.state !== "done";
+  const blocked = game.pkg_requires_console && (game.format || game.shelf_format) === "pkg";
+  const refused = task?.state === "done" && task.retryable === false;
+  let label = "安装";
+  let note = row.error || "";
+  let disabled = false;
+  if (row.pending) {
+    label = "正在提交…";
+    disabled = true;
+  } else if (active) {
+    label = task.state === "running" ? "查看进度" : "查看队列";
+    note = jobText(task, true);
+  } else if (!remote) {
+    label = "查看详情";
+    note = game.state === "installed" ? "已安装" : game.state === "continue" ? "未装完"
+      : game.state === "update" ? "有更新" : blocked ? "请在主机上安装" : "已在网盘";
+  } else if (game.state === "installed") {
+    label = "已安装";
+    disabled = true;
+  } else if (blocked) {
+    label = "仅限主机";
+    disabled = true;
+  } else if (game.state === "need-settings") {
+    label = "设置存放位置";
+  } else if (refused || !["install", "continue", "update"].includes(game.state)) {
+    label = "暂不可安装";
+    note = note || task?.message || actionText[game.state] || "";
+    disabled = true;
+  } else if (task?.state === "done" && settledState(task) !== "installed") {
+    label = task.status === "interrupted" ? "继续安装" : "重试";
+    note = note || task.message || "";
+  } else if (game.state !== "install") {
+    label = actionText[game.state];
+  }
+  action.textContent = label;
+  action.setAttribute("aria-label", [label, displayName(entry.game), item?.filename || item?.variant].filter(Boolean).join(" · "));
+  action.title = blocked && remote ? "请在主机上运行盘游安装自制 PKG" : "";
+  action.disabled = disabled;
+  action.className = "btn small " + (disabled || active || !remote ? "quiet" : "primary");
+  status.textContent = note;
+  status.classList.toggle("warn", Boolean(row.error || refused));
+}
+
+async function directoryAction(entry, row) {
+  const { item, action } = row;
+  const game = item || entry.game;
+  const task = taskFor(game.path);
+  if (task && task.state !== "done") return openTask(task);
+  if (!item) return openDetail(game, action);
+  if (!isDirectoryPath(item.path)) {
+    return openDetail({
+      ...entry.game, path: item.path, name: item.serial || entry.game.name, title_id: item.serial,
+      state: item.state, on_drive: item.on_drive, variant: item.format, shelf_format: item.format, archive_bytes: item.size,
+      variant_label: item.variant, pkg_requires_console: item.pkg_requires_console,
+    }, action);
+  }
+  if (item.state === "need-settings") return show("settings", "target");
+  if (!item.path.startsWith(":directory:") || row.pending || action.disabled) return;
+  row.error = "";
+  row.pending = true;
+  paintDirectoryItem(entry, row);
+  row.error = await startInstall(item);
+  row.pending = false;
+  paintDirectoryItem(entry, row);
 }
 
 function updateLede() {
@@ -518,6 +679,12 @@ function updateLede() {
     go.type = "button";
     go.addEventListener("click", () => show("settings", "target"));
     lede.append(go, "后才能安装。");
+    return;
+  }
+  if (directoryView && counts.all) {
+    const consolePkg = games.some((game) => game.pkg_requires_console || game.directory_items?.some((item) => item.pkg_requires_console));
+    lede.textContent = consolePkg ? "请在主机上打开盘游安装 PKG，盘游会自动转存所选版本。"
+      : "选择版本后点击安装，盘游会自动转存到你的网盘。";
     return;
   }
   if (counts.all) lede.textContent = counts.installed ? `已装到主机 ${counts.installed} 个。` : "点开游戏就能装到主机。";
@@ -846,9 +1013,21 @@ async function discardInstall(game) {
 async function startInstall(game, skip) {
   const error = await queueAction("/api/install", skip ? { path: game.path, skip } : { path: game.path });
   if (error && detail && detail.game === game) detail.fail(error);
+  return error;
 }
 
 function openTask(task) {
+  if (isDirectoryPath(task.path)) {
+    dockOpen = true;
+    paintDock();
+    const row = queueRows.get(task.path);
+    if (row) {
+      row.item.classList.add("expanded");
+      row.open.focus();
+      row.item.scrollIntoView({ block: "nearest" });
+    }
+    return;
+  }
   const game = games.find((item) => item.path === task.path);
   if (game) {
     openDetail(game);
@@ -973,7 +1152,7 @@ function queueRowActions(task) {
   if (settledState(task) !== "installed" && task.retryable !== false) {
     buttons.push(queueButton(task.status === "interrupted" ? "继续" : "重试", () => queueAction("/api/install", { path: task.path })));
   }
-  if (task.status === "interrupted") {
+  if (task.status === "interrupted" && !isDirectoryPath(task.path)) {
     const discard = queueButton("删除", async () => {
       discard.disabled = true;
       const error = await discardInstall(task);
@@ -1433,6 +1612,7 @@ function buildConfirm() {
 }
 
 function openDetail(game, opener) {
+  if (isDirectoryPath(game.path)) return;
   closeDetail();
   // 切换格式会改写详情的路径。保留列表里的游戏根目录，下次打开再按最新副本选格式。
   const preferPublished = game.kind === "homebrew" || Boolean(game.source_formats?.length);
@@ -3199,7 +3379,8 @@ shelfRefresh.addEventListener("click", async () => {
 });
 
 sortSelect.addEventListener("change", () => {
-  sortBy = sortSelect.value;
+  if (directoryView) directorySort = sortSelect.value;
+  else sortBy = sortSelect.value;
   reloadShelf();
 });
 

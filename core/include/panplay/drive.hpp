@@ -86,6 +86,8 @@ struct ShareTransfer {
   bool invalid = false;
   // 网盘空间不够。
   bool quota = false;
+  // 单项转存独占创建的临时目录编号。失败时也交给调用者核对，只清理仍归本次使用的目录。
+  std::string created_dir_id;
 };
 
 struct DriveQuota {
@@ -123,6 +125,14 @@ class DrivePlugin {
   virtual ShareListing list_share(const std::string& surl, const std::string& pwd);
   // 把分享整份转存到 dest_dir，目录没有时先建好（连同上级目录）。
   virtual ShareTransfer transfer_share(const std::string& surl, const std::string& pwd, const std::string& dest_dir);
+  // 只转存分享中的一个文件或目录。file_id 是网盘返回的原始十进制文本，不能降级为整份转存。
+  // 单项所在目录可能很深，names 可以为空，调用者需在临时目录核对实际副本。
+  virtual ShareTransfer transfer_share_item(const std::string&, const std::string&, const std::string&,
+                                            const std::string&) {
+    return {{}, "这个网盘不支持按文件编号转存", false, false, {}};
+  }
+  // 确保目录及其上级存在，返回出错原因。
+  virtual std::string ensure_directory(const std::string&) { return "这个网盘不支持创建目录"; }
   // 把 from 挪到 to（完整路径，可以同时改名）。to 已经存在时失败。返回出错原因。
   virtual std::string move_path(const std::string& from, const std::string& to);
   virtual DriveQuota quota();

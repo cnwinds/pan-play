@@ -853,6 +853,10 @@ std::shared_ptr<const ShelfListing> shelf_listing(panplay::DrivePlugin& drive, b
   if (!fresh && shelf_cache && shelf_cache->key == key) return shelf_cache;
   const std::string library_path = settings.library_path();
   const auto children = drive.list(library_path, error);
+  if (error->size() >= 8 && error->compare(error->size() - 8, 8, "errno=-9") == 0) {
+    const auto library = shelf_library();
+    if (library && !library->directory_shares.empty() && library->library_dir == shelf_root(library_path)) error->clear();
+  }
   if (!error->empty()) return nullptr;
   auto listing = std::make_shared<ShelfListing>();
   listing->key = key;
@@ -1012,7 +1016,7 @@ std::string game_sources_json(const ShelfLibrary* library, bool has_other) {
 std::string games_json(panplay::DrivePlugin& drive, const std::string& query) {
   const bool fresh = query_param(query, "fresh") == "1";
   const std::string filter = query_param(query, "filter");
-  const std::string source = query_param(query, "source");
+  std::string source = query_param(query, "source");
   const std::string needle = ascii_lower(query_param(query, "q"));
   const std::size_t offset = static_cast<std::size_t>(std::max(0L, std::strtol(query_param(query, "offset").c_str(), nullptr, 10)));
   long limit = std::strtol(query_param(query, "limit").c_str(), nullptr, 10);
@@ -1071,6 +1075,105 @@ std::string games_json(panplay::DrivePlugin& drive, const std::string& query) {
   for (const auto& folder : listing->folders) entries.emplace_back(&folder, Where::drive);
   for (const auto& folder : listing->orphans) entries.emplace_back(&folder, Where::console);
   for (const auto& folder : remote_folders) entries.emplace_back(&folder, Where::shelf);
+  // 每个来源独立显示。当前页空了仍能切换，来源失效时回到首个有内容的来源。
+  std::unordered_set<std::string> populated;
+  std::map<std::string, std::string> copies;
+  std::unordered_set<std::string> console_only;
+  for (const auto& [entry, where] : entries) {
+    const auto* game = library ? library->find(entry->title_id) : nullptr;
+    if (!game) has_other = true;
+    else {
+      for (const auto& variant : game->variants) populated.insert(variant.source_id);
+      if (game->homebrew() && where != Where::shelf) {
+        copies[entry->title_id] = entry->path;
+        if (where == Where::console) console_only.insert(entry->title_id);
+      }
+    }
+  }
+  const ShelfSource* chosen = nullptr;
+  if (library) {
+    for (const auto& share : library->directory_shares) populated.insert(share.source_id);
+    for (const auto& option : library->sources) {
+      if (option.id == source) { chosen = &option; break; }
+      if (!chosen && populated.count(option.id)) chosen = &option;
+    }
+    if (!chosen && !has_other && !library->sources.empty()) chosen = &library->sources.front();
+  }
+  if (source == ":drive" && has_other) chosen = nullptr;
+  source = chosen ? chosen->id : has_other ? ":drive" : "";
+  const auto include = [&](const std::string& state) {
+    ++all;
+    const bool on_console = state == "installed" || state == "update";
+    if (on_console) ++installed;
+    if (state == "continue") ++continuing;
+    if (filter == "installed") return on_console;
+    if (filter == "todo") return !on_console && state != "continue";
+    if (filter == "continue") return state == "continue";
+    return true;
+  };
+
+  // 只向浏览器发送展示字段和不透明的版本标识，分享地址、提取码和网盘文件编号留在本机。
+  std::unordered_set<std::string> merged;
+  if (chosen && chosen->kind == "baidu_share") {
+    for (const auto& share : library->directory_shares) {
+      if (share.source_id != source) continue;
+      std::map<std::string, std::size_t> index;
+      std::vector<std::vector<const DirectoryItem*>> groups;
+      for (const auto& item : share.items) {
+        const auto inserted = index.emplace(item.group, groups.size());
+        if (inserted.second) groups.emplace_back();
+        groups[inserted.first->second].push_back(&item);
+      }
+      for (auto& group : groups) {
+        std::stable_partition(group.begin(), group.end(), [](const auto* item) { return !item->archived; });
+        std::string files, title = group.front()->name;
+        std::string state = listing->dest_ready ? "install" : "need-settings";
+        std::string terms = chosen->name;
+        for (const auto* item : group) {
+          const auto it = copies.find(item->serial);
+          const bool local = it != copies.end();
+          const bool orphan = local && console_only.count(item->serial);
+          const std::string path = !local ? kDirectoryPrefix + item->id : orphan ? it->second :
+              panplay::join_storage_path(it->second, shelf_variant_dir(item->format));
+          std::string status = listing->dest_ready ? "install" : "need-settings";
+          if (local) {
+            merged.insert(item->serial);
+            const auto renamed = overrides.find(item->serial);
+            if (renamed != overrides.end()) title = renamed->second;
+            if (orphan) status = "installed";
+            else if (listing->sink_ready) status = shelf_state(placement, item->serial, item->serial, path);
+            if (!orphan && status == "installed") {
+              const auto detail = cached_game_detail(listing->key, path);
+              if (detail && detail->state == "update") status = "update";
+            }
+            if (status == "update" || (status == "installed" && state != "update") ||
+                (status == "continue" && state != "installed" && state != "update")) state = status;
+          } else if (const auto task = placement.queued.find(path); task != placement.queued.end()) {
+            status = task->second;
+          }
+          terms += "\n" + item->name + "\n" + item->filename + "\n" + item->variant + "\n" + item->hint_serial + "\n" + item->serial;
+          if (!files.empty()) files += ",";
+          files += "{\"path\":\"" + panplay::json_escape(path) + "\",\"filename\":\"" + panplay::json_escape(item->filename) +
+                   "\",\"variant\":\"" + panplay::json_escape(item->variant) + "\",\"format\":\"" + item->format +
+                   "\",\"size\":" + std::to_string(item->size) + ",\"archived\":" + (item->archived ? "true" : "false") +
+                   ",\"state\":\"" + status + "\"";
+          if (orphan) files += ",\"on_drive\":false";
+          if (local) files += ",\"serial\":\"" + item->serial + "\"";
+#if !defined(PANPLAY_PS5)
+          if (item->format == "pkg") files += ",\"pkg_requires_console\":true";
+#endif
+          files += "}";
+        }
+        if (!include(state) || chinese_only || multi_only) continue;
+        if (!needle.empty() && ascii_lower(title + "\n" + terms).find(needle) == std::string::npos) continue;
+        const auto fields = ",\"kind\":\"homebrew\",\"display_name\":\"" + panplay::json_escape(title) +
+                            "\",\"source_name\":\"" + panplay::json_escape(chosen->name) +
+                            "\",\"directory_items\":[" + files + "]";
+        rows.push_back({folder_json(title, ":directory-group:" + group.front()->group, "", group.front()->size, state, fields),
+                        title, {}, 0});
+      }
+    }
+  }
   for (const auto& [entry, where] : entries) {
     const ShelfListing::Folder& folder = *entry;
     const bool on_drive = where == Where::drive;
@@ -1078,15 +1181,14 @@ std::string games_json(panplay::DrivePlugin& drive, const std::string& query) {
     const ShelfGame* shelf = found == shelf_games.end() ? nullptr : found->second;
     const ShelfGame* listed_game = library ? library->find(folder.title_id) : nullptr;
     const bool homebrew = listed_game != nullptr && listed_game->homebrew();
+    if (merged.count(folder.title_id)) continue;
     std::vector<std::string> source_formats;
     if (!listed_game) {
-      has_other = true;
       if (!source.empty() && source != ":drive") continue;
     } else if (!source.empty()) {
       source_formats = listed_game->formats_from(source);
       if (source_formats.empty()) continue;
     }
-    ++all;
     std::string state = "need-settings";
     if (where == Where::console) state = "installed";
     else if (listing->sink_ready) state = shelf_state(placement, folder.name, folder.title_id, folder.path);
@@ -1096,12 +1198,7 @@ std::string games_json(panplay::DrivePlugin& drive, const std::string& query) {
       const auto detail = cached_game_detail(listing->key, folder.path);
       if (detail && detail->state == "update") state = "update";
     }
-    const bool on_console = state == "installed" || state == "update";
-    if (on_console) ++installed;
-    if (state == "continue") ++continuing;
-    if (filter == "installed" && !on_console) continue;
-    if (filter == "todo" && (on_console || state == "continue")) continue;
-    if (filter == "continue" && state != "continue") continue;
+    if (!include(state)) continue;
     std::string search_text;
     panplay::StoreMeta store;
     const std::string meta = game_meta_fields(folder.name, folder.title_id, overrides, false, &search_text, &store);
@@ -1174,7 +1271,7 @@ std::string games_json(panplay::DrivePlugin& drive, const std::string& query) {
   }
   const std::size_t matched = rows.size();
   return "{\"games\":[" + items + "],\"offset\":" + std::to_string(offset) + ",\"total\":" + std::to_string(matched) +
-         ",\"sources\":" + game_sources_json(library.get(), has_other) +
+         ",\"selected_source\":\"" + panplay::json_escape(source) + "\",\"sources\":" + game_sources_json(library.get(), has_other) +
          ",\"all\":" + std::to_string(all) + ",\"installed\":" + std::to_string(installed) +
          ",\"continue\":" + std::to_string(continuing) + ",\"need_settings\":" + (listing->dest_ready ? "false" : "true") + ",\"version\":" + std::to_string(version) + "}";
 }
@@ -2124,6 +2221,66 @@ panplay::InstallResult install_with_auto_resume(const std::string& path, panplay
   }
 }
 
+// 队列里未转存的版本只有资源库标识。进入原安装流程前，必须先拿到真实的游戏编号和目录。
+std::string resolve_directory_task(std::string& path, panplay::CancelToken& cancel, bool& retryable) {
+  try {
+    const AppSettings settings = load_settings();
+    std::string error;
+    auto sink = open_sink(settings, &error);
+    if (!sink) return error.empty() ? "请先设置存放位置" : error;
+    const auto conflict = [&](const std::string& id) -> std::string {
+      const auto latest = load_settings();
+      if (latest.drive != settings.drive || latest.library_path() != settings.library_path() ||
+          latest.dest() != settings.dest() || latest.prefix() != settings.prefix()) return "游戏库或存放位置已变化，请重新选择";
+      const auto same = [&](const std::string& name) { return ascii_lower(name) == ascii_lower(id); };
+      for (const auto& dir : {settings.prefix(), panplay::join_storage_path(settings.prefix(), ".panplay-staging")}) {
+        std::string read_error;
+        const auto dirs = sink->list_children(dir, &read_error);
+        if (!read_error.empty()) return "无法核对存放位置：" + read_error;
+        if (std::any_of(dirs.begin(), dirs.end(), same)) return "已有同编号的游戏或未完成的安装：" + id;
+      }
+#if defined(PANPLAY_PS5)
+      if (console_app_installed(id)) return "主机上已有相同编号的程序：" + id;
+#endif
+      std::lock_guard<std::mutex> lock(installs.mu);
+      const auto same_game = [&](const std::string& other) { return panplay::find_title_id(folder_name_of(other)) == id; };
+      for (const auto& task : installs.waiting) if (same_game(task.path)) return "已有同编号的安装排队：" + id;
+      for (const auto& other : installs.discarding) if (same_game(other)) return "正在处理同编号的游戏：" + id;
+      return "";
+    };
+    auto drive = open_drive();
+    const auto result = prepare_directory_on_drive(*drive, settings, sizes_key(settings), path, queued_paths(), cancel,
+      [](const std::string& message) {
+        panplay::InstallResult step;
+        step.message = message;
+        publish_progress(step);
+      }, conflict);
+    if (!result.transferred) {
+      retryable = result.retryable;
+      return result.error.empty() ? "转存已中止" : result.error;
+    }
+    {
+      std::lock_guard<std::mutex> lock(installs.mu);
+      installs.current->path = path;
+      save_queue_locked();
+    }
+    {
+      std::lock_guard<std::mutex> lock(shelf_mu);
+      shelf_cache.reset();
+    }
+    library_changed();
+    std::string listing_error;
+    shelf_listing(*drive, true, &listing_error);
+    tidy_drive_later(drive, settings, sizes_key(settings), panplay::game_dir_of(path), queued_paths, [] {
+      std::string ignored;
+      shelf_listing(*open_drive(), true, &ignored);
+    });
+    return "";
+  } catch (const std::exception& e) {
+    return std::string("目录转存失败：") + e.what();
+  }
+}
+
 void queue_worker() {
   for (;;) {
     std::string path;
@@ -2154,10 +2311,18 @@ void queue_worker() {
       panplay::log_info("开始安装，停掉正在进行的测速");
     }
     panplay::log_info("开始安装 " + path);
-    usage_install_started(path);
-    usage_used(path);
-    panplay::InstallResult result = install_with_auto_resume(path, *cancel);
-    usage_install_stopped(path);
+    panplay::InstallResult result;
+    const bool directory = path.rfind(kDirectoryPrefix, 0) == 0;
+    const auto preparation = directory ? resolve_directory_task(path, *cancel, result.retryable) : std::string();
+    if (!preparation.empty() || cancel->cancelled()) {
+      result.status = cancel->cancelled() ? "interrupted" : "error";
+      result.message = preparation;
+    } else {
+      usage_install_started(path);
+      usage_used(path);
+      result = install_with_auto_resume(path, *cancel);
+      usage_install_stopped(path);
+    }
     if (result.status == "interrupted" && cancel->cancelled()) {
       result.message = result.files_done > 0
                            ? "已暂停，已装好 " + std::to_string(result.files_done) + " 个文件，点继续接着装"
@@ -2177,11 +2342,13 @@ void queue_worker() {
         if (result.status == "installed") announce_installed(path, registered);
       }
 #endif
-    } else {
+    } else if (path.rfind(kDirectoryPrefix, 0) != 0) {
       save_install_progress(path, progress_of(result));
     }
-    forget_game_detail(path);
-    refresh_shelf_placement();
+    if (path.rfind(kDirectoryPrefix, 0) != 0) {
+      forget_game_detail(path);
+      refresh_shelf_placement();
+    }
     // 存放位置写满了：后面排队的装下去只会接着失败，整个队列停下，这个游戏回到队首，腾出空间后点继续接着装。
     const bool disk_full = result.status == "error" && panplay::is_disk_full_error(result.message);
 #if defined(PANPLAY_PS5)
@@ -2303,8 +2470,10 @@ std::string rate_fields(const InstallTask& task, bool running) {
 }
 
 std::string task_json(const InstallTask& task, const char* state, const NameOverrides& overrides) {
-  const std::string name = folder_name_of(task.path);
-  const std::string title_id = panplay::find_title_id(name);
+  const auto library = shelf_library();
+  const auto* item = library ? library->directory_item(task.path) : nullptr;
+  const std::string name = item ? item->name : task.path.rfind(kDirectoryPrefix, 0) == 0 ? "目录版本已变化" : folder_name_of(task.path);
+  const std::string title_id = item ? "" : panplay::find_title_id(name);
   const panplay::InstallResult& r = task.result;
   return std::string("{\"path\":\"") + panplay::json_escape(task.path) + "\",\"name\":\"" + panplay::json_escape(name) +
          "\",\"title_id\":\"" + panplay::json_escape(title_id) + "\",\"game_dir\":\"" +
@@ -2316,7 +2485,9 @@ std::string task_json(const InstallTask& task, const char* state, const NameOver
          ",\"files_checked\":" + std::to_string(r.files_checked) + ",\"files_to_check\":" + std::to_string(r.files_to_check) +
          ",\"dictionary\":" + std::to_string(r.dictionary) + ",\"slow\":\"" + panplay::json_escape(r.slow) + "\"" +
          ",\"retryable\":" + (r.retryable ? "true" : "false") + rate_fields(task, std::strcmp(state, "running") == 0) +
-         game_meta_fields(name, title_id, overrides, false) + "}";
+         (task.path.rfind(kDirectoryPrefix, 0) == 0 ?
+              ",\"kind\":\"homebrew\",\"display_name\":\"" + panplay::json_escape(name) + "\"" :
+              game_meta_fields(name, title_id, overrides, false)) + "}";
 }
 
 // 队列顺序：正在装的，排队的，最近完成的。
@@ -3054,6 +3225,31 @@ void handle_client(SOCKET client, bool local_peer) {
       const auto waiting = std::find_if(installs.waiting.begin(), installs.waiting.end(),
                                         [&](const InstallTask& task) { return task.path == path; });
       if (target == "/api/install") {
+        if (path.front() == ':') {
+          const auto library = shelf_library();
+          const auto* selected = library ? library->directory_item(path) : nullptr;
+          if (!selected) {
+            reply_json(client, 409, json_error("此版本已经变更，请同步资源库后重新选择"));
+            return;
+          }
+          if (!selected->serial.empty()) {
+            const auto matches = [&](const std::string& other) {
+              return panplay::find_title_id(folder_name_of(other)) == selected->serial;
+            };
+            if ((installs.current && matches(installs.current->path)) ||
+                std::any_of(installs.waiting.begin(), installs.waiting.end(), [&](const auto& task) { return matches(task.path); }) ||
+                std::any_of(installs.discarding.begin(), installs.discarding.end(), matches)) {
+              reply_json(client, 409, json_error("这个程序正在安装或处理中，请刷新列表"));
+              return;
+            }
+          }
+#if !defined(PANPLAY_PS5)
+          if (selected->format == "pkg") {
+            reply_json(client, 409, json_error("自制 PKG 请在主机上安装"));
+            return;
+          }
+#endif
+        }
         if (running || waiting != installs.waiting.end()) {
           reply_json(client, 409, json_error("这个游戏已经在安装队列里"));
           return;
@@ -3063,7 +3259,7 @@ void handle_client(SOCKET client, bool local_peer) {
           return;
         }
         // 带了 skip 就是用户刚选过要装哪些；没带（继续、重试）沿用上次的选择。
-        if (const panplay::Json* skip = json.get("skip")) {
+        if (const panplay::Json* skip = json.get("skip"); skip && path.front() != ':') {
           std::set<std::string> skipped;
           for (const auto& id : skip->array) {
             if (!id.text.empty()) skipped.insert(id.text);
@@ -3444,7 +3640,6 @@ int run_server(const ServerOptions& options) {
   std::cout << "按 Ctrl+C 结束" << std::endl;
 #endif
   if (options.on_ready) options.on_ready(local_url, other_url, code);
-  load_queue();
   start_review_sync(open_drive);
   start_size_scan(open_drive, library_changed);
   start_shelf_library_sync(open_drive, [] {
@@ -3455,6 +3650,8 @@ int run_server(const ServerOptions& options) {
     }
     library_changed();
   });
+  // 队列里可能有未转存的目录版本，必须先加载上次的资源库。
+  load_queue();
   start_drive_usage_sync(open_drive, installed_game_dirs);
   start_shelf_feedback_sync(open_drive);
   PANPLAY_DEBUG("安装队列恢复完，开始接受连接");
