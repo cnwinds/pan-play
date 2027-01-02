@@ -563,7 +563,7 @@ std::string site_cover_key(const std::string& url) {
   return text;
 }
 
-// 盘架资源库里有这款游戏时，商店和资料库都没有的名字、封面、介绍用盘架的（介绍取自资源站帖子）。
+// 名称按本机与盘架的改名规则选取，封面和介绍仍优先采用商店资料。
 std::string game_meta_fields(const std::string& name, const std::string& title_id, const NameOverrides& overrides,
                              bool detail, std::string* search_text = nullptr, panplay::StoreMeta* meta_out = nullptr) {
   const auto library = shelf_library();
@@ -610,6 +610,7 @@ std::string game_meta_fields(const std::string& name, const std::string& title_i
 
   if (search_text != nullptr) {
     *search_text = display_name + "\n" + (match.found ? match.entry.name : "") + "\n" + shelf_name;
+    if (meta.found && meta.name != display_name) *search_text += "\n" + meta.name;
     if (shelf) *search_text += "\n" + shelf->info.source_name + "\n" + shelf->info.variant_label + "\n" + shelf->info.version;
   }
 
@@ -1476,7 +1477,7 @@ std::string install_location(const AppSettings& settings, const std::string& pat
   return (std::filesystem::u8path(settings.local_dir) / std::filesystem::u8path(folder)).u8string();
 }
 
-// 游戏界面上显示的名字：用户改过的、商店的中文名、资料库的英文名，都没有就用网盘目录名。
+// 队列和安装提示沿用游戏库的名称优先级。
 std::string game_display_name(const std::string& path) {
   const std::string name = folder_name_of(path);
   const std::string title_id = panplay::find_title_id(name);
