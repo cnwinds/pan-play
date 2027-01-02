@@ -68,7 +68,6 @@
               </svg>
             </button>
           </div>
-          <p class="lede" id="lede" role="status">正在读取网盘里的游戏…</p>
         </div>
         <div class="library-tools">
           <div class="filters" role="group" aria-label="筛选">
@@ -82,8 +81,6 @@
                     title="只看 PlayStation 商店标了中文字幕或中文语音的游戏">有中文</button>
             <button type="button" class="chip-toggle" data-refine="multi" aria-pressed="false"
                     title="只看支持两人及以上同屏游玩的游戏">多人同屏</button>
-            <button type="button" class="chip-toggle" data-refine="homebrew" aria-pressed="false"
-                    title="只看在盘架里添加的自制程序">自制程序</button>
             <label class="sort">
               <span class="visually-hidden">排序方式</span>
               <select id="sort">
@@ -97,6 +94,7 @@
           </div>
         </div>
       </header>
+      <p class="shelf-error" id="shelf-error" role="alert"></p>
       <div class="shelf" id="shelf"></div>
       <p class="empty" id="shelf-empty" role="status" hidden></p>
       <p class="shelf-more" id="shelf-more" role="status" hidden></p>

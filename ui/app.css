@@ -293,7 +293,7 @@ button:disabled { cursor: default; }
 .library-head {
   display: flex;
   flex-wrap: wrap;
-  align-items: flex-end;
+  align-items: center;
   justify-content: space-between;
   gap: 1rem 2rem;
   margin-bottom: 1.75rem;
@@ -321,18 +321,10 @@ button:disabled { cursor: default; }
   font-weight: 400;
 }
 
-.lede {
-  margin-top: 0.35rem;
-  color: var(--muted);
-}
-
-.lede button {
-  padding: 0;
-  border: 0;
-  background: none;
-  color: var(--signal-hi);
-  text-decoration: underline;
-  text-underline-offset: 3px;
+.shelf-error:empty { display: none; }
+.shelf-error {
+  margin-bottom: 1rem;
+  color: var(--danger);
 }
 
 .filters {
@@ -427,6 +419,8 @@ button:disabled { cursor: default; }
 .shelf-refresh:hover:not(:disabled) { color: var(--text); border-color: var(--faint); }
 .shelf-refresh:disabled { color: var(--signal-hi); }
 .shelf-refresh[aria-busy="true"] svg { animation: spin 0.9s linear infinite; }
+.shelf-refresh.requested svg { display: none; }
+.shelf-refresh.requested::after { content: "✓"; color: var(--mint); }
 
 .library-head select {
   height: 32px;

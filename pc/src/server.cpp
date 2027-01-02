@@ -1005,12 +1005,12 @@ std::string game_sources_json(const ShelfLibrary* library, bool has_other) {
   if (library) {
     for (const auto& source : library->sources) add(source);
   }
-  if (has_other) add({":drive", "网盘或主机上的其他游戏", "drive"});
+  if (has_other) add({":drive", "未匹配的游戏", "drive"});
   return out + "]";
 }
 
 // 一页游戏。filter 是 all/installed/continue（装到一半）/todo（没装过），q 匹配目录名、Title ID、展示名和英文名。
-// cn=1 只留商店标了中文字幕或语音的，multi=1 只留支持两人以上的，homebrew=1 只留盘架里添加的自制程序；
+// cn=1 只留商店标了中文字幕或语音的，multi=1 只留支持两人以上的。
 // sort 是 newest（和盘架一样按收录时间从新到旧）/rating/release/name，不传按目录顺序。
 // total 是符合全部筛选的总数，all/installed/continue 只按来源统计，来源选项不受分页和搜索影响。
 std::string games_json(panplay::DrivePlugin& drive, const std::string& query) {
@@ -1025,7 +1025,6 @@ std::string games_json(panplay::DrivePlugin& drive, const std::string& query) {
   const std::string sort = query_param(query, "sort");
   const bool chinese_only = query_param(query, "cn") == "1";
   const bool multi_only = query_param(query, "multi") == "1";
-  const bool homebrew_only = query_param(query, "homebrew") == "1";
 
   // 在读列表之前取：读的过程中又有变化时，页面拿到的是旧号，会再取一次。
   const long long version = library_version.load();
@@ -1208,7 +1207,6 @@ std::string games_json(panplay::DrivePlugin& drive, const std::string& query) {
     }
     if (chinese_only && !(store.found && (store.has_cn_sub() || store.has_cn_voice()))) continue;
     if (multi_only && !(store.found && store.players >= 2)) continue;
-    if (homebrew_only && !homebrew) continue;
     const std::string shown = search_text.substr(0, search_text.find('\n'));
     // 打开过详情、读过压缩包的才知道指纹；没读过的不查，列表不为这个多发请求。
     std::string review_field = where == Where::console ? ",\"on_drive\":false" : "";

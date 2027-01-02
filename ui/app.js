@@ -8,7 +8,7 @@ const shelfEmpty = $("#shelf-empty");
 const shelfMore = $("#shelf-more");
 const shelfEnd = $("#shelf-end");
 const gameCount = $("#game-count");
-const lede = $("#lede");
+const shelfError = $("#shelf-error");
 const search = $("#search");
 const filterButtons = document.querySelectorAll(".filter");
 const refineButtons = document.querySelectorAll("[data-refine]");
@@ -61,10 +61,9 @@ try {
 } catch {
   // 浏览器可能没有开放本地存储。
 }
-let refreshNote = "";
-// 筛选：cn 只看有中文的，multi 只看多人同屏的（都按商店资料），homebrew 只看盘架里添加的自制程序；
+// 筛选：cn 只看有中文的，multi 只看多人同屏的（都按商店资料）。
 // sortBy 为空时按网盘目录顺序；浏览器刷新时会恢复下拉框上次的选择，所以从下拉框取初值。
-const refine = { cn: false, multi: false, homebrew: false };
+const refine = { cn: false, multi: false };
 let sortBy = sortSelect.value;
 let directorySort = "newest";
 const siteSearchHint = search.placeholder;
@@ -73,7 +72,7 @@ let searchTimer = 0;
 // 游戏库按页从服务器取：loaded 是已经取到的位置，total 是符合当前筛选的总数，counts 是当前来源的数量。
 let loaded = 0;
 let total = 0;
-let counts = { all: 0, installed: 0, continue: 0, need_settings: false };
+let counts = { all: 0, installed: 0, continue: 0 };
 let pageToken = 0;
 let pageLoading = false;
 let loggedIn = false;
@@ -306,7 +305,9 @@ function paintArt(art, game) {
 function updateSources(next = [], selected = "") {
   const active = next.find((s) => s.id === selected) || next[0];
   const id = active?.id || "";
-  if (id && id !== savedSource) {
+  // 首次同步之前可能只有网盘目录，等资源库到达后再恢复用户上次选的来源。
+  const driveOnly = next.length === 1 && id === ":drive";
+  if (id && !driveOnly && id !== savedSource) {
     savedSource = id;
     try {
       localStorage.setItem("panplay.source", id);
@@ -336,7 +337,7 @@ function updateSources(next = [], selected = "") {
   });
   sourceSelect.replaceChildren(...options);
   sourceSelect.value = id;
-  sourceSelect.parentElement.hidden = !sources.length;
+  sourceSelect.parentElement.hidden = !sources.length || driveOnly;
 }
 
 function renderCounts() {
@@ -354,19 +355,17 @@ function renderCounts() {
   }
   shelfEmpty.hidden = loaded > 0;
   const source = sources.find((item) => item.id === sourceSelect.value);
-  if (source && (query || filter !== "all" || (!directoryView && (refine.homebrew || refine.cn || refine.multi)))) {
+  if (source && (query || filter !== "all" || (!directoryView && (refine.cn || refine.multi)))) {
     shelfEmpty.textContent = "此来源没有匹配的游戏。请清除搜索或筛选条件后再试。";
   } else if (source?.kind === "baidu_share") {
     shelfEmpty.textContent = "此来源还没有可安装的程序。请同步资源库后再试。";
   } else if (source) shelfEmpty.textContent = "此来源暂无游戏。请切换来源或稍后再试。";
   else if (!counts.all) shelfEmpty.textContent = "游戏库目录里还没有游戏文件夹。";
   else if (query) shelfEmpty.textContent = `没有找到“${search.value.trim()}”。`;
-  else if (refine.homebrew && !refine.cn && !refine.multi) shelfEmpty.textContent = "没有符合筛选的自制程序。";
   else if (refine.cn || refine.multi) shelfEmpty.textContent = "没有符合筛选的游戏。商店资料还在补全时，稍后会多一些。";
   else if (filter === "installed") shelfEmpty.textContent = "还没有装到主机上的游戏。";
   else if (filter === "continue") shelfEmpty.textContent = "没有装到一半的游戏。";
   else shelfEmpty.textContent = "这里没有游戏了。";
-  updateLede();
 }
 
 // 当前窗口放得下几个游戏：按书架实际的列数和行高算，再多一行，好让页面滚得起来。
@@ -393,7 +392,8 @@ async function fetchShelf({ reset = false, fresh = false, keep = false } = {}) {
   shelfMore.textContent = "正在加载更多…";
   const limit = reset && (fresh || keep) ? Math.max(loaded, pageSize()) : pageSize();
   const params = new URLSearchParams({ offset: reset ? 0 : loaded, limit });
-  const sourceId = sourceSelect.value || (reset ? savedSource : "");
+  const previousId = sourceSelect.value;
+  const sourceId = sourceSelect.parentElement.hidden ? savedSource : previousId;
   if (sourceId) params.set("source", sourceId);
   if (filter !== "all") params.set("filter", filter);
   if (query) params.set("q", query);
@@ -402,7 +402,6 @@ async function fetchShelf({ reset = false, fresh = false, keep = false } = {}) {
   else {
     if (refine.cn) params.set("cn", "1");
     if (refine.multi) params.set("multi", "1");
-    if (refine.homebrew) params.set("homebrew", "1");
     if (sortBy) params.set("sort", sortBy);
   }
   if (fresh) params.set("fresh", "1");
@@ -411,7 +410,7 @@ async function fetchShelf({ reset = false, fresh = false, keep = false } = {}) {
     if (token !== pageToken) return;
     updateSources(data.sources, data.selected_source ?? sourceId);
     // 翻页途中当前来源被删除时，从服务端选中的有效来源重新取第一页。
-    if (!reset && sourceId !== sourceSelect.value) return fetchShelf({ reset: true });
+    if (!reset && previousId !== sourceSelect.value) return fetchShelf({ reset: true });
     const page = data.games || [];
     for (const game of page) syncGameState(game);
     // 格子整个换掉后，手柄焦点和关详情时要回到的格子都换到同一款游戏的新格子上。
@@ -445,8 +444,8 @@ async function fetchShelf({ reset = false, fresh = false, keep = false } = {}) {
       all: data.all || 0,
       installed: data.installed || 0,
       continue: data.continue || 0,
-      need_settings: Boolean(data.need_settings),
     };
+    if (reset) shelfError.textContent = "";
     renderCounts();
     scheduleMetaPoll(reset && !keep);
     if (reset && Number.isFinite(data.version)) shelfVersion = data.version;
@@ -476,7 +475,7 @@ new IntersectionObserver((entries) => {
 window.addEventListener("resize", fillViewport);
 
 function reloadShelf() {
-  fetchShelf({ reset: true }).catch((error) => { lede.textContent = error.message; });
+  fetchShelf({ reset: true }).catch((error) => { shelfError.textContent = error.message; });
 }
 
 // 格子上画出来的东西：这些都没变时格子原样留着。整个换掉封面要重新加载，游戏库一重取整页就闪一下。
@@ -668,28 +667,6 @@ async function directoryAction(entry, row) {
   paintDirectoryItem(entry, row);
 }
 
-function updateLede() {
-  lede.replaceChildren();
-  if (refreshNote) {
-    lede.textContent = refreshNote;
-    return;
-  }
-  if (counts.all && counts.need_settings) {
-    const go = el("button", "", "到设置里填写存放位置");
-    go.type = "button";
-    go.addEventListener("click", () => show("settings", "target"));
-    lede.append(go, "后才能安装。");
-    return;
-  }
-  if (directoryView && counts.all) {
-    const consolePkg = games.some((game) => game.pkg_requires_console || game.directory_items?.some((item) => item.pkg_requires_console));
-    lede.textContent = consolePkg ? "请在主机上打开盘游安装 PKG，盘游会自动转存所选版本。"
-      : "选择版本后点击安装，盘游会自动转存到你的网盘。";
-    return;
-  }
-  if (counts.all) lede.textContent = counts.installed ? `已装到主机 ${counts.installed} 个。` : "点开游戏就能装到主机。";
-}
-
 async function loadGames() {
   try {
     await fetchShelf({ reset: true, fresh: true });
@@ -704,7 +681,7 @@ async function loadGames() {
       loginText.textContent = signedOutHint;
       return;
     }
-    if (loggedIn) lede.textContent = error.message;
+    if (loggedIn) shelfError.textContent = error.message;
     else loginText.textContent = error.message;
   }
 }
@@ -3358,22 +3335,21 @@ sourceSelect.addEventListener("change", reloadShelf);
 shelfRefresh.addEventListener("click", async () => {
   shelfRefresh.disabled = true;
   shelfRefresh.setAttribute("aria-busy", "true");
-  refreshNote = "正在请求同步资源库…";
-  updateLede();
   try {
     await api("/api/shelf-library/refresh", {});
-    refreshNote = "已请求同步资源库，请稍后查看。";
-    updateLede();
     await fetchShelf({ reset: true, fresh: true });
+    shelfRefresh.classList.add("requested");
+    shelfRefresh.title = "已请求同步资源库";
+    shelfRefresh.setAttribute("aria-label", shelfRefresh.title);
   } catch (error) {
-    refreshNote = "刷新失败，请稍后重试。";
-    updateLede();
+    shelfError.textContent = error.message || "刷新失败，请稍后重试。";
   } finally {
     shelfRefresh.removeAttribute("aria-busy");
     window.setTimeout(() => {
       shelfRefresh.disabled = false;
-      refreshNote = "";
-      updateLede();
+      shelfRefresh.classList.remove("requested");
+      shelfRefresh.title = "同步资源库";
+      shelfRefresh.setAttribute("aria-label", shelfRefresh.title);
     }, 5000);
   }
 });
