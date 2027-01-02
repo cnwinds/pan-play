@@ -594,6 +594,9 @@ std::string game_meta_fields(const std::string& name, const std::string& title_i
   if (custom != overrides.end()) {
     display_name = custom->second;
     name_source = "user";
+  } else if (shelf && shelf->prefer_shelf_name()) {
+    display_name = shelf_name;
+    name_source = "shelf";
   } else if (meta.found) {
     display_name = meta.name;
     name_source = "store";
@@ -607,6 +610,7 @@ std::string game_meta_fields(const std::string& name, const std::string& title_i
 
   if (search_text != nullptr) {
     *search_text = display_name + "\n" + (match.found ? match.entry.name : "") + "\n" + shelf_name;
+    if (shelf) *search_text += "\n" + shelf->info.source_name + "\n" + shelf->info.variant_label + "\n" + shelf->info.version;
   }
 
   std::string cover_url;
@@ -632,7 +636,22 @@ std::string game_meta_fields(const std::string& name, const std::string& title_i
                      panplay::json_escape(match.entry.publisher_id) + "\",\"platform\":\"" +
                      panplay::json_escape(match.entry.platform) + "\",\"catalog_matched\":" +
                      (match.found ? "true" : "false") + ",\"catalog_match_by\":\"" + panplay::json_escape(match.match_by) + "\"";
-  if (homebrew) json += ",\"kind\":\"homebrew\",\"version\":\"" + panplay::json_escape(shelf->info.version) + "\"";
+  if (shelf && !shelf->info.source_name.empty()) {
+    json += ",\"source_name\":\"" + panplay::json_escape(shelf->info.source_name) + "\"";
+  }
+  if (shelf && name_source == "shelf" && !shelf->info.name_origin.empty()) {
+    json += ",\"name_origin\":\"" + panplay::json_escape(shelf->info.name_origin) + "\"";
+  }
+  if (homebrew) {
+    json += ",\"kind\":\"homebrew\",\"version\":\"" + panplay::json_escape(shelf->info.version) +
+            "\",\"variant_label\":\"" + panplay::json_escape(shelf->info.variant_label) + "\"";
+    if (shelf->variants.size() == 1) {
+      json += ",\"shelf_format\":\"" + panplay::json_escape(shelf->variants.front().format) + "\"";
+#if !defined(PANPLAY_PS5)
+      if (shelf->variants.front().format == "pkg") json += ",\"pkg_requires_console\":true";
+#endif
+    }
+  }
   return json + store_meta_fields(meta, detail);
 }
 
@@ -1080,6 +1099,10 @@ std::string games_json(panplay::DrivePlugin& drive, const std::string& query) {
       }
     }
     std::int64_t bytes = on_drive ? listed_bytes(sizes, listing->key, folder.path) : 0;
+    // 刚同步时网盘用量缓存还没填好，单一格式的自制程序已有盘架核对过的大小。
+    if (on_drive && bytes <= 0 && homebrew && listed_game->variants.size() == 1) {
+      bytes = listed_game->variants.front().size;
+    }
     if (!on_drive && shelf) {
       bytes = std::min_element(shelf->variants.begin(), shelf->variants.end(), [](const auto& left, const auto& right) {
                 return panplay::variant_rank(shelf_variant_dir(left.format).substr(1)) <
@@ -1466,6 +1489,7 @@ std::string game_display_name(const std::string& path) {
   if (!title_id.empty() && !homebrew) match = panplay::GameCatalog::instance().lookup(title_id, name);
   const std::int64_t concept_id = homebrew ? 0 : store_concept_of(match, shelf);
   panplay::StoreMeta meta;
+  if (shelf && shelf->prefer_shelf_name()) return shelf->name;
   if (concept_id > 0 && store_meta != nullptr) store_meta->lookup(concept_id, &meta);
   if (meta.found && !meta.name.empty()) return meta.name;
   if (match.found && !match.entry.name.empty()) return match.entry.name;

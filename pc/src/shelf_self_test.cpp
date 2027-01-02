@@ -560,6 +560,10 @@ const char* kHomebrewLibrary = R"({"version":2,"games":[
  {"title_id":"HBRW00001","kind":"homebrew","name":"某个模拟器","info":{"description":"自己做的","version":"1.2.3","cover_file":"/盘游/封面/HBRW00001-ab.img"},
   "variants":[{"format":"folder","size":0}]},
  {"title_id":"PPSA93339","kind":"homebrew","name":"用了 PPSA 编号的自制","variants":[{"format":"zstd","size":0}]},
+ {"title_id":"DEMO00520","kind":"homebrew","name":"星际旅途","info":{"name_origin":"directory","source_name":"分享样例","variant_label":"v2 · 中文版","version":"01.002"},
+  "variants":[{"format":"pkg","size":7763677382}]},
+ {"title_id":"HBRW00003","kind":"homebrew","name":"不接受外来链接","variants":[{"format":"pkg","size":1,"surl":"1unused"}]},
+ {"title_id":"PPSA93340","name":"盘架改名","info":{"name_origin":"custom","source_name":"网站样例"},"variants":[{"format":"folder","surl":"1sample"}]},
  {"title_id":"PPSA00030","name":"普通游戏没有链接的格式丢掉","info":{"cover_file":"/盘游/封面/PPSA00030-ab.img"},
   "variants":[{"format":"exfat","surl":"1s30","pwd":"x"},{"format":"folder"}]},
  {"title_id":"PPSA00031","name":"普通游戏全没有链接","variants":[{"format":"folder"}]},
@@ -587,6 +591,15 @@ int check_homebrew() {
   if (library->find("PPSA00031") != nullptr) return fail("普通游戏所有格式都没有链接应该整个跳过");
   const ShelfGame* numbered = library->find("PPSA93339");
   if (numbered == nullptr || !numbered->homebrew()) return fail("PPSA 编号的自制程序要按 kind 认");
+  const ShelfGame* pkg = library->find("DEMO00520");
+  if (!pkg || !pkg->prefer_shelf_name() || pkg->name != "星际旅途" || pkg->info.name_origin != "directory" ||
+      pkg->info.source_name != "分享样例" || pkg->info.variant_label != "v2 · 中文版" || pkg->info.version != "01.002" ||
+      pkg->variants.size() != 1 || !pkg->variants.front().surl.empty() || pkg->variants.front().size != 7763677382LL ||
+      shelf_variant_dir(pkg->variants.front().format) != "@pkg") return fail("网盘目录名称和安装格式应分别读取");
+  const auto* custom = library->find("PPSA93340");
+  if (!custom || !custom->prefer_shelf_name() || plain->prefer_shelf_name()) return fail("盘架改名优先，旧资源库仍沿用原名称规则");
+  const auto* extra = library->find("HBRW00003");
+  if (!extra || !extra->variants.front().surl.empty()) return fail("自制程序不应携带远程转存信息");
   const ShelfGame* unknown_kind = library->find("PPSA00032");
   if (unknown_kind == nullptr || unknown_kind->homebrew()) return fail("不认识的 kind 应该当普通游戏");
   if (library->find("PPSA00001")->kind != "game") return fail("普通游戏的 kind 应该是 game");
@@ -615,6 +628,20 @@ int check_homebrew() {
     if (tidy_drive(drive, test_settings(50), key, "", {}) != 1 || drive.has("/lib/PPSA00020") || !drive.has("/lib/HBRW00001/@folder")) {
       use_shelf_library(saved);
       return fail("装在主机上的自制程序不该排在普通游戏前面被退");
+    }
+  }
+  // 文件名、目录推断名和编号不同，仍按编号下的 @pkg 直接找到原文件。
+  {
+    FakeDrive drive;
+    const std::string path = "/lib/DEMO00520/@pkg";
+    drive.add_file(path + "/release.pkg", 7763677382LL);
+    const auto prepared = prepare_on_drive(drive, test_settings(150), key, path, {}, cancel, [](const std::string&) {});
+    const auto sets = panplay::collect_sets(drive, path, &error);
+    if (!prepared.error.empty() || prepared.transferred || drive.transfers != 0 || !error.empty() ||
+        sets.size() != 1 || sets.front().format != "pkg" || sets.front().parts.size() != 1 ||
+        sets.front().parts.front().path != path + "/release.pkg" || sets.front().parts.front().size != 7763677382LL) {
+      use_shelf_library(saved);
+      return fail("已转存的自制 PKG 应从本人的网盘副本安装");
     }
   }
   // 网盘里已经没有的自制程序：不转存，报不能重试的错。

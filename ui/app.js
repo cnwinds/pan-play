@@ -157,7 +157,7 @@ function displayName(game) {
 }
 
 function platformText(game) {
-  if (game.kind === "homebrew") return "自制";
+  if (game.kind === "homebrew") return game.shelf_format === "pkg" ? "自制 PKG" : "自制";
   if (game.platform) return game.platform.toUpperCase();
   const id = (game.title_id || "").toUpperCase();
   if (id.startsWith("PPSA")) return "PS5";
@@ -505,7 +505,8 @@ async function loadGames() {
 }
 
 const sharedMetaFields = [
-  "display_name", "name_source", "store_locale", "catalog_name", "cover_url", "meta_state",
+  "display_name", "name_source", "name_origin", "source_name", "shelf_format", "variant_label", "kind", "version",
+  "pkg_requires_console", "store_locale", "catalog_name", "cover_url", "meta_state",
   "rating", "rating_count", "has_cn_sub", "has_cn_voice", "players",
 ];
 
@@ -1083,7 +1084,10 @@ function langLabels(codes) {
 // 详情里的商店规格，没有的项不显示。
 function storeSpecs(game) {
   const rows = [["发行商", game.publisher], ["类型", game.genres], ["发售日期", game.release_date]];
-  if (game.kind === "homebrew") rows.unshift(["版本", game.version], ["编号", game.title_id]);
+  if (game.kind === "homebrew") {
+    rows.unshift(["编号", game.title_id], ["版本", game.version],
+      ["安装格式", variantLabel(game.variant || game.shelf_format)], ["文件标注", game.variant_label]);
+  }
   if (game.store_platforms?.length) rows.push(["平台", game.store_platforms.join(" / ")]);
   if (game.edition) {
     const kind = game.classification && game.classification !== "FULL_GAME"
@@ -1129,7 +1133,12 @@ function nameSourceText(game) {
   if (game.name_source === "user") return "手动修改";
   if (game.name_source === "store") return storeLocaleText[game.store_locale] || "商店";
   if (game.name_source === "catalog") return "PlayStation-Titles 英文名";
-  if (game.name_source === "shelf") return game.kind === "homebrew" ? "自制程序" : "盘架资源库";
+  if (game.name_source === "shelf") {
+    if (game.name_origin === "directory") return "盘架识别的游戏目录名";
+    if (game.name_origin === "custom") return "盘架手动修改";
+    if (game.name_origin === "post") return "盘架采集的游戏名";
+    return game.kind === "homebrew" ? "自制程序" : "盘架资源库";
+  }
   return "网盘目录名";
 }
 
@@ -1667,7 +1676,8 @@ function openDetail(game, opener) {
     const variants = game.variants || [];
     if (!variants.length || variants.some((item) => item.path === game.path)) return false;
     const installed = variants.find((item) => item.format === game.installed_variant && game.installed_variant);
-    switchVariant((installed || variants[0]).path);
+    const published = game.kind === "homebrew" && variants.find((item) => !item.remote && item.format === game.shelf_format);
+    switchVariant((installed || published || variants[0]).path);
     return true;
   };
   const paintVariants = (busy) => {
@@ -1780,8 +1790,13 @@ function openDetail(game, opener) {
     const toInstall = ["install", "continue"].includes(game.state) && !running && !queued;
     const linkDead = toInstall && Boolean(remoteVariant && remoteVariant.alive === false);
     if (linkDead) label = "链接已失效";
+    const needsCopy = game.kind === "homebrew" && remoteVariant && toInstall;
+    const consoleOnly = game.pkg_requires_console && (game.variant || game.shelf_format) === "pkg" &&
+      !running && !queued && ["need-settings", "install", "continue", "update"].includes(game.state);
+    if (consoleOnly) label = "请在主机上安装";
+    if (needsCopy) label = "网盘副本缺失";
     // 装的时候点主按钮暂停，暂停了点它继续；收尾、注册这些停不下来的阶段不能点。
-    const look = unshelved || linkDead || refused || waitingLayers ? null : jobLook(game, task, label);
+    const look = unshelved || linkDead || refused || waitingLayers || needsCopy || consoleOnly ? null : jobLook(game, task, label);
     const pausable = Boolean(running && look && ["prep", "check", "copy", "retry"].includes(look.phase));
     action.classList.toggle("job", Boolean(look));
     action.dataset.phase = look ? look.phase : "";
@@ -1795,11 +1810,15 @@ function openDetail(game, opener) {
     if (running) action.disabled = !pausable;
     else if (queued) action.disabled = !queuePaused;
     else {
-      action.disabled = unshelved || waitingLayers || refused || linkDead || ["installed", "unsupported", "empty", "other"].includes(game.state) ||
+      action.disabled = unshelved || waitingLayers || refused || linkDead || needsCopy || consoleOnly || ["installed", "unsupported", "empty", "other"].includes(game.state) ||
         (game.state !== "need-settings" && archivesRead && !game.formats);
     }
     let remoteText = "";
-    if (remoteVariant && toInstall) {
+    if (needsCopy) {
+      remoteText = "请先在盘架中重新加入这款游戏，再同步资源库。";
+    } else if (consoleOnly) {
+      remoteText = "这款自制 PKG 需要在主机上运行盘游安装。";
+    } else if (remoteVariant && toInstall) {
       if (remoteVariant.alive === false) {
         remoteText = "盘架检查时这个分享链接已经失效，装不了，换别的格式试试。";
       } else if (remoteVariant.review_state === "bad") {
@@ -1886,6 +1905,7 @@ function openDetail(game, opener) {
     about.hidden = desc.hidden && rating.hidden && specs.hidden;
 
     const originRows = [["名称来源", nameSourceText(game)]];
+    if (game.source_name) originRows.push(["采集来源", game.source_name]);
     const english = (game.catalog_name || "").trim();
     if (english && english !== displayName(game)) originRows.push(["英文名", english]);
     const originNodes = originRows.flatMap(([key, value]) => [el("dt", "", key), el("dd", "", value)]);

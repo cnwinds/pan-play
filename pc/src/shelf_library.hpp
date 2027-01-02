@@ -83,6 +83,10 @@ struct ShelfGameInfo {
   std::string cover_file;
   // 自制程序 param.json 里的版本。
   std::string version;
+  // 展示资料。来源名、作者标注的版本或语言都不能用于拼装网盘路径。
+  std::string source_name;
+  std::string variant_label;
+  std::string name_origin;
 
   bool empty() const { return cover.empty() && description.empty() && publisher.empty() && release_date.empty(); }
 };
@@ -101,6 +105,9 @@ struct ShelfGame {
   std::vector<ShelfVariant> variants;
 
   bool homebrew() const { return kind == "homebrew"; }
+  bool prefer_shelf_name() const {
+    return !name.empty() && (homebrew() || info.name_origin == "custom" || info.name_origin == "post");
+  }
 };
 
 struct ShelfLibrary {

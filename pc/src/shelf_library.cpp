@@ -232,6 +232,9 @@ std::shared_ptr<ShelfLibrary> parse_shelf_library(const std::string& text, std::
       if (game.info.cover.rfind("https://", 0) != 0 && game.info.cover.rfind("http://", 0) != 0) game.info.cover.clear();
       game.info.cover_file = info->str("cover_file");
       game.info.version = info->str("version");
+      game.info.source_name = info->str("source_name");
+      game.info.name_origin = info->str("name_origin");
+      if (game.homebrew()) game.info.variant_label = info->str("variant_label");
       // 自制程序的图标只在网盘里，没有帖子封面的原地址。
       if ((game.info.cover.empty() && !game.homebrew()) || game.info.cover_file.rfind(kLibraryDir + "/封面/", 0) != 0 ||
           game.info.cover_file.find("..") != std::string::npos) {
@@ -242,11 +245,16 @@ std::shared_ptr<ShelfLibrary> parse_shelf_library(const std::string& text, std::
       for (const auto& entry : variants->array) {
         ShelfVariant variant;
         variant.format = entry.str("format");
+        variant.size = static_cast<std::int64_t>(entry.num("size"));
+        // 自制程序已经在网盘里。即使有多余的分享字段，也不允许按普通游戏转存或清理。
+        if (game.homebrew()) {
+          if (!variant.format.empty()) game.variants.push_back(std::move(variant));
+          continue;
+        }
         variant.surl = entry.str("surl");
         variant.pwd = entry.str("pwd");
         variant.version = entry.str("version");
         variant.firmware = entry.str("firmware");
-        variant.size = static_cast<std::int64_t>(entry.num("size"));
         if (const panplay::Json* alive = entry.get("alive"); alive && alive->type == panplay::Json::Type::boolean) {
           variant.alive = alive->boolean ? 1 : 0;
         }
@@ -257,7 +265,7 @@ std::shared_ptr<ShelfLibrary> parse_shelf_library(const std::string& text, std::
           variant.review_note = review->str("note");
         }
         variant.plan = parse_plan(entry.get("plan"));
-        if (variant.format.empty() || (variant.surl.empty() && !game.homebrew())) continue;
+        if (variant.format.empty() || variant.surl.empty()) continue;
         game.variants.push_back(std::move(variant));
       }
     }

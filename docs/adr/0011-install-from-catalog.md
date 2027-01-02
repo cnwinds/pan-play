@@ -42,6 +42,7 @@
 - `store_concept_id`：自己的商店页是空的，借同名游戏的。
 - `info`：商店没有介绍时，取自帖子的 `cover`、`cover_file`、`description`、`publisher`、`release_date`，每项可能缺。主机常连不上图床，所以盘架把封面传到网盘，盘游先读 `cover_file`，页面经 `/api/site-cover/<编号>` 取。
 - `library_dir` 是盘架的转存目录，两边必须一样。和盘游的设置不同时，设置页直接填成它，保存后生效。
+- `info.source_name` 为采集来源名称。可选的 `info.name_origin` 为 `custom`、`post` 时，盘游采用盘架手动设置的名称或帖子中文名。盘游本机的手动改名优先。旧版资源库缺少这些字段时仍按原规则取名。
 - 自制程序的条目见 [0016](0016-homebrew-apps.md)。
 
 盘游每 30 分钟看一次有没有变，打开游戏库时超过 5 分钟没看也看一次；本机存一份 `shelf-library.json`。
